@@ -130,9 +130,9 @@ public class RecordingService extends Service {
 
     private void connect() {
         try {
-            String token = URLEncoder.encode(BuildConfig.ACCESS_TOKEN, "UTF-8");
+            String token = URLEncoder.encode(ServerSettings.getAccessToken(this), "UTF-8");
             Request request = new Request.Builder()
-                    .url(BuildConfig.SERVER_URL + "?token=" + token)
+                    .url(ServerSettings.getServerUrl(this) + "?token=" + token)
                     .build();
             webSocket = client.newWebSocket(request, new WebSocketListener() {
                 @Override

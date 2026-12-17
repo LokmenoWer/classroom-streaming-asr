@@ -9,6 +9,17 @@
 - **阅读友好**：输入、移动光标或滚动阅读后，空闲 5 秒才自动回到最新行。
 - **本地留存**：每次会话保存 16kHz 单声道 PCM16 WAV 和 UTF-8 TXT。
 
+## 直接安装 APK
+
+可以从 [GitHub Releases](https://github.com/SoulGateKey/classroom-streaming-asr/releases/latest) 下载公开发布的 APK。
+
+发布包使用占位配置，不包含任何私人服务器地址或令牌。首次打开会弹出服务器设置，也可以在主界面右上角点击齿轮，随时修改：
+
+- `serverUrl`：例如 `ws://192.168.1.100:14514/ws`
+- `token`：与电脑根目录 `config.json` 中的令牌一致
+
+设置保存在手机本地，修改后无需重新编译 APK。
+
 ## 工作原理
 
 ```text
@@ -195,7 +206,13 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 将 APK 传到手机安装，并允许安装未知来源应用。Debug APK 使用本机调试证书签名，适合自己测试；正式分发请自行配置 Release 签名。
 
-**仓库不提供也不上传预先编译的 APK，使用者需要自行构建。**
+也可以自行构建不含私人配置的公开版本：
+
+```bash
+./gradlew.bat assembleRelease -PASR_CONFIG_FILE=../config.example.json
+```
+
+公开 APK 会在首次启动时要求填写服务器设置。正式发布包可以从 GitHub Releases 下载，源码仓库不包含 APK 文件。
 
 ## 7. 让手机连接电脑
 
@@ -206,7 +223,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
    ```text
    ws://电脑局域网IP:14514/ws
    ```
-3. 重新构建并安装 APK。
+3. 在 App 右上角齿轮中填入相同地址，无需重新编译。
 4. 确保 Windows 防火墙允许 Python 或 TCP 14514 入站。
 
 不要使用 `127.0.0.1` 作为手机访问地址，除非是在本机模拟器或明确配置了端口转发。
@@ -224,8 +241,8 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 ## 使用方法
 
-1. 打开 App，点击“开始使用麦克风转录”。
-2. 允许麦克风和通知权限。
+1. 首次打开时填写服务器地址和令牌；以后可点击右上角齿轮修改。
+2. 点击“开始使用麦克风转录”，允许麦克风和通知权限。
 3. 快速草稿会持续显示，Qwen 校正后自动替换对应片段。
 4. 已校正的前文可直接修改；实时尾部在校正后开放编辑。
 5. 点击“暂停”等待当前片段完成，可以编辑全文。
@@ -250,7 +267,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 ### App 提示访问令牌错误
 
-确认根目录 `config.json` 中的 `token` 与构建 APK 时使用的配置一致。修改令牌后需要重新构建并安装 APK。
+确认 App 齿轮设置中的 `token` 与电脑根目录 `config.json` 一致。可以直接在 App 中修改，无需重新构建。
 
 ### 手机无法连接
 
@@ -269,7 +286,8 @@ android/app/build/outputs/apk/debug/app-debug.apk
 ### 修改配置后哪端需要重启
 
 - 修改模型、切句或服务端口：重启 Python 服务。
-- 修改 `serverUrl` 或 `token`：重新构建并安装 APK。
+- 修改服务端 `token`：重启 Python 服务，并在 App 齿轮设置中同步修改。
+- 修改 App 的 `serverUrl` 或 `token`：在齿轮设置中修改，下次开始转录时生效，无需重新构建。
 - 修改 `context`：重启 Python 服务即可。
 
 ## 项目结构

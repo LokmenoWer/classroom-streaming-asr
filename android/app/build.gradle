@@ -2,10 +2,15 @@ plugins {
     id 'com.android.application'
 }
 
-def configFile = rootProject.file('../config.json')
+def configFile = rootProject.file(findProperty('ASR_CONFIG_FILE') ?: '../config.json')
 def sharedConfig = configFile.exists() ? new groovy.json.JsonSlurper().parse(configFile, 'UTF-8') : [:]
 def serverUrl = sharedConfig.serverUrl ?: 'ws://127.0.0.1:14514/ws'
 def accessToken = sharedConfig.token ?: ''
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file('keystore.properties')
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { signingProperties.load(it) }
+}
 
 android {
     namespace 'moe.pigqwq.classroomasr'
@@ -15,8 +20,8 @@ android {
         applicationId 'moe.pigqwq.classroomasr'
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName '1.1.3'
+        versionCode 6
+        versionName '1.2.0'
         buildConfigField 'String', 'SERVER_URL', "\"${serverUrl}\""
         buildConfigField 'String', 'ACCESS_TOKEN', "\"${accessToken}\""
     }
@@ -25,9 +30,23 @@ android {
         buildConfig true
     }
 
+    signingConfigs {
+        release {
+            if (signingPropertiesFile.exists()) {
+                storeFile rootProject.file(signingProperties.getProperty('storeFile'))
+                storePassword signingProperties.getProperty('storePassword')
+                keyAlias signingProperties.getProperty('keyAlias')
+                keyPassword signingProperties.getProperty('keyPassword')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (signingPropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

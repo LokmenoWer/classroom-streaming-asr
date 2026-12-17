@@ -2,6 +2,7 @@ package moe.pigqwq.classroomasr;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -23,6 +24,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -104,6 +106,9 @@ public class MainActivity extends Activity implements RecordingService.Listener 
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildInterface();
+        if (ServerSettings.needsConfiguration(this)) {
+            showSettingsDialog();
+        }
     }
 
     private void buildInterface() {
@@ -119,7 +124,20 @@ public class MainActivity extends Activity implements RecordingService.Listener 
         title.setTextSize(28);
         title.setTextColor(Color.rgb(15, 23, 42));
         title.setTypeface(null, android.graphics.Typeface.BOLD);
-        root.addView(title);
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageButton settingsButton = new ImageButton(this);
+        settingsButton.setImageResource(android.R.drawable.ic_menu_manage);
+        settingsButton.setColorFilter(Color.rgb(71, 85, 105));
+        settingsButton.setBackgroundColor(Color.TRANSPARENT);
+        settingsButton.setContentDescription("服务器设置");
+        settingsButton.setPadding(dp(10), dp(10), dp(10), dp(10));
+        settingsButton.setOnClickListener(v -> showSettingsDialog());
+        header.addView(settingsButton, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        root.addView(header);
 
         TextView server = new TextView(this);
         server.setText("v" + BuildConfig.VERSION_NAME + " · 480ms 草稿 · Qwen 1.7B 自动校正");
@@ -304,7 +322,70 @@ public class MainActivity extends Activity implements RecordingService.Listener 
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    private void showSettingsDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(22), dp(12), dp(22), 0);
+
+        TextView urlLabel = new TextView(this);
+        urlLabel.setText("服务器地址（以 /ws 结尾）");
+        form.addView(urlLabel);
+        EditText urlInput = new EditText(this);
+        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setSingleLine(true);
+        urlInput.setHint("ws://192.168.1.100:14514/ws");
+        urlInput.setText(ServerSettings.getServerUrl(this));
+        urlInput.setSelection(urlInput.length());
+        form.addView(urlInput);
+
+        TextView tokenLabel = new TextView(this);
+        tokenLabel.setText("访问令牌");
+        LinearLayout.LayoutParams tokenParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tokenParams.setMargins(0, dp(16), 0, 0);
+        form.addView(tokenLabel, tokenParams);
+        EditText tokenInput = new EditText(this);
+        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setSingleLine(true);
+        tokenInput.setHint("与电脑 config.json 中的 token 一致");
+        tokenInput.setText(ServerSettings.getAccessToken(this));
+        form.addView(tokenInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("服务器设置")
+                .setView(form)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String url = urlInput.getText().toString().trim();
+                    String token = tokenInput.getText().toString().trim();
+                    android.net.Uri uri = android.net.Uri.parse(url);
+                    String scheme = uri.getScheme();
+                    boolean validScheme = "ws".equals(scheme) || "wss".equals(scheme);
+                    if (!validScheme || uri.getHost() == null || !url.endsWith("/ws")) {
+                        urlInput.setError("请输入正确地址，例如 ws://192.168.1.100:14514/ws");
+                        return;
+                    }
+                    if (token.isEmpty() || token.startsWith("replace-")) {
+                        tokenInput.setError("请输入真实的访问令牌");
+                        return;
+                    }
+                    ServerSettings.save(this, url, token);
+                    dialog.dismiss();
+                    Toast.makeText(this, "设置已保存，下次开始转录时生效",
+                            Toast.LENGTH_SHORT).show();
+                }));
+        dialog.show();
+    }
+
     private void requestAndStart() {
+        if (ServerSettings.needsConfiguration(this)) {
+            showSettingsDialog();
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             String[] permissions;
