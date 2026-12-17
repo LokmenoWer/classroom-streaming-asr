@@ -317,6 +317,11 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 不同手机输入法、教室噪声和远距离麦克风的识别效果可能不同。
 
+## Roadmap / TODO
+
+1. 允许 App 使用第三方云端语音识别模型，例如 Qwen Streaming ASR 或 Whisper。
+2. 新增电脑端 GUI，用于查看、修改和回听录音与文本。
+
 ## 开源许可
 
 项目源码使用 [MIT License](LICENSE)。
