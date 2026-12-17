@@ -1,0 +1,42 @@
+plugins {
+    id 'com.android.application'
+}
+
+def configFile = rootProject.file('../config.json')
+def sharedConfig = configFile.exists() ? new groovy.json.JsonSlurper().parse(configFile, 'UTF-8') : [:]
+def serverUrl = sharedConfig.serverUrl ?: 'ws://127.0.0.1:14514/ws'
+def accessToken = sharedConfig.token ?: ''
+
+android {
+    namespace 'moe.pigqwq.classroomasr'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'moe.pigqwq.classroomasr'
+        minSdk 26
+        targetSdk 34
+        versionCode 5
+        versionName '1.1.3'
+        buildConfigField 'String', 'SERVER_URL', "\"${serverUrl}\""
+        buildConfigField 'String', 'ACCESS_TOKEN', "\"${accessToken}\""
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
