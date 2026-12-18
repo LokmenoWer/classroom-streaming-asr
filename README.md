@@ -2,7 +2,7 @@
 
 中文课堂实时语音转录系统。Android / iOS App 采集麦克风音频，Windows / macOS 电脑在本地完成识别，不依赖云端 ASR API。
 
-- **Paraformer Streaming**：CPU 上生成约 480ms 延迟的快速草稿。
+- **Paraformer Streaming**：默认每积累 300ms 音频生成一次草稿，实际出字还取决于语音内容和推理耗时。
 - **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 或 Apple Silicon Metal，结合上下文校正短句并补充标点。
 - **中英文与数字**：Qwen 按音频片段自动识别语言。校正后，常见日期、页码、小数、百分比和逐位读出的编号会转为阿拉伯数字，例如 `第42页`、`3.14%`、`0123`。快速草稿仍以中文为主，手动编辑的文字不会再次转换。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
@@ -167,7 +167,9 @@ Copy-Item config.example.json config.json
 | `port` | 电脑端 WebSocket 端口 |
 | `serverUrl` | **手机访问电脑**的地址，必须包含 `/ws` |
 | `token` | App 与服务端共用的访问令牌 |
-| `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
+| `streaming_device` | 快速草稿设备，默认 `cpu`，GPU 留给 Qwen |
+| `draft_ms` | 草稿窗口，支持 300、360、480 毫秒，默认 300 |
+| `draft_threads` | 可选推理线程数，Apple Silicon 默认 1，其他平台默认 4 |
 | `qwen_model` | PyTorch 版 Qwen 本地模型目录，支持相对项目根目录的路径 |
 | `qwen_backend` | 默认 `auto`：Apple Silicon 使用 `mlx`，其他平台使用 `pytorch` |
 | `mlx_int8` | 默认 `true`，仅对 MLX 解码器的线性层做 8 位量化，并将 MLX 可复用缓存限制在 256 MiB。量化可能改变个别识别结果，设为 `false` 后重启可恢复原始精度和默认缓存策略。 |
@@ -186,6 +188,15 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 `config.json` 供电脑服务和 Android 构建使用。iOS 在首次启动时填写相同的 `serverUrl` 和 `token`，以后可直接在 App 齿轮设置中修改，无需重新编译。该文件已被 `.gitignore` 忽略，不要提交真实地址或令牌。
+
+### 本机性能调优（Windows 和 macOS）
+
+完成服务端依赖安装、创建配置并将两个模型缓存到本机后，断开手机，在 Windows 双击 `性能调优.bat`，在 Mac 双击 `性能调优.command`。窗口使用 Python 的 Tk，缺少时请安装带 Tcl/Tk 的 Python 并重新创建虚拟环境。建议先关闭占用显存的服务进程，尤其是 Windows 上的 CUDA 服务。
+
+1. 默认选取最近的本地录音，也可以选择至少 7.2 秒的中文讲话 WAV。程序从前 45 秒选取较有声的一段，建议使用有停顿的真实课堂录音。
+2. 点击「检测并应用」完成测速和配置写入，或点「仅检测」再决定是否应用。测速期间可取消。录音只在本地读取，不上传音频或转写文本。
+3. 默认 CPU 草稿比较 1、2、4 线程及 300、360、480 毫秒窗口。保留当前识别模型和设备。程序通过首字估算、推理耗时的第 95 百分位和草稿与 Qwen 的文本一致度筛选组合，再根据校正耗时、录音音量和停顿估算分段参数。首字估算不含网络和手机显示时间，一致度不等于准确率。建议在真实教室复测。
+4. 只改写上表中的草稿窗口、线程数和四项分段设置。旧值保存在本机 `.asr-tuning-backup.json`，点「恢复上次配置」可撤销最近一次调优。旧版服务首次升级需重启。新版服务在全部客户端断开后的下一次连接读取参数，改变线程数时会重新加载草稿模型。
 
 ## 5. 启动电脑服务
 
@@ -216,7 +227,7 @@ http://127.0.0.1:14514/health
 ```json
 {
   "status": "ok",
-  "draft": "Paraformer 480ms cpu",
+  "draft": "Paraformer 300ms cpu",
   "corrector": "Qwen3-ASR-1.7B mlx",
   "corrector_backend": "mlx"
 }
@@ -364,7 +375,7 @@ MLX 模型下载失败时，可先执行第 3 节的手动下载命令，并把 
 
 ### 识别一直出草稿但长时间不校正
 
-连续讲话时最长约 12 秒校正一次。如果环境噪声较大，`silence_threshold` 可能把静音判断为讲话，可适当调整阈值或增大 `max_segment_seconds` 附近的参数进行测试。
+默认按 10ms 音频帧检测静音。每段满 1.5 秒且末尾连续 250ms 的 RMS 低于 0.012 时送去校正，连续讲话时每 5 秒送一次。显示定稿还需等待模型推理。轻声讲话频繁断句时可调低 `silence_threshold`。若术语常被截断，可增大 `max_segment_seconds`。已有配置请同步修改 `config.json` 并重启服务。
 
 ### 修改配置后哪端需要重启
 

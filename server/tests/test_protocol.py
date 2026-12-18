@@ -3,6 +3,7 @@ import json
 import shutil
 import sys
 import unittest
+from unittest.mock import AsyncMock
 import wave
 from pathlib import Path
 
@@ -44,10 +45,13 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.app.config = {
             "token": "integration-token",
             "silence_threshold": 0.006,
-            "min_segment_seconds": 0.2,
-            "max_segment_seconds": 0.2,
+            "min_segment_seconds": 0.5,
+            "max_segment_seconds": 0.5,
             "silence_seconds": 0.1,
         }
+        self.app.reload_lock = asyncio.Lock()
+        self.app.clients = 0
+        self.app.reload_tuning = AsyncMock()
         self.app.recognizer = FakeRecognizer()
         self.app.corrector = FakeCorrector()
         self.server = await serve(self.app.handle, "127.0.0.1", 0, ping_interval=None)
@@ -148,10 +152,50 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
         session = asr_server.Session()
         pcm = np.arange(17023, dtype="<i2").tobytes()
         blocks = [session.draft_input(pcm[i:i+2730]) for i in range(0, len(pcm), 2730)]
-        self.assertEqual([len(b) for b in blocks if b], [15360, 15360])
+        self.assertEqual([len(b) for b in blocks if b], [9600] * 3)
         blocks.append(session.draft_input(bytes(16000), final=True))
         self.assertEqual(b"".join(blocks), pcm + bytes(16000))
         self.assertFalse(session.draft_pcm)
+
+    async def test_first_draft_and_exact_cut_stop(self):
+        def recognize(session, pcm, is_final=False):
+            return "重复尾字" if is_final else "草稿"
+
+        self.app.recognizer.recognize = recognize
+        async with connect(self.uri()) as ws:
+            await ws.send('{"type":"start","sample_rate":16000,"channels":1}')
+            await self.receive_until(ws, "ready")
+            await ws.send(bytes(9600))
+            draft = await self.receive_until(ws, "text", "draft")
+            self.assertEqual(draft["text"], "草稿")
+            await ws.send(bytes(6400))
+            await ws.send('{"type":"stop"}')
+            self.assertEqual((await self.receive_until(ws, "done"))["transcript"], "校正")
+
+    async def test_cuts_are_independent_of_packet_size(self):
+        self.app.config = {}
+        speech = np.full(16000, 3000, dtype="<i2").tobytes()
+        quiet = np.full(4000, 300, dtype="<i2").tobytes()
+        audio = speech + quiet * 2 + speech * 5 + speech[:500]
+        for size in (274, 2730, len(audio)):
+            session = asr_server.Session()
+            segments = []
+            drafts = []
+            for i in range(0, len(audio), size):
+                for part, cut in self.app.audio_parts(session, audio[i:i+size]):
+                    drafts.append(part)
+                    if cut:
+                        await self.app.queue_correction(session)
+                        segments.append(session.correction_queue.get_nowait()[0])
+            self.assertEqual(segments, [speech + quiet * 2, speech * 5])
+            self.assertEqual(session.segment_audio, speech[:500])
+            self.assertEqual(b"".join(drafts), audio)
+
+    async def test_short_pause_does_not_cut(self):
+        self.app.config = {}
+        speech = np.full(32000, 3000, dtype="<i2").tobytes()
+        audio = speech + bytes(7680) + speech + bytes(8000)
+        self.assertEqual(list(self.app.audio_parts(asr_server.Session(), audio)), [(audio, True)])
 
     async def test_invalid_token_closes_with_4401(self):
         async with connect(self.uri("wrong-token")) as websocket:
