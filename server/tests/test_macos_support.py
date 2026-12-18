@@ -103,7 +103,7 @@ class MLXCorrectorTests(unittest.TestCase):
 
         self.assertEqual(result, "校正文字")
         self.assertEqual(calls["model_path"], "model")
-        self.assertEqual(calls["language"], "Chinese")
+        self.assertIsNone(calls["language"])
         self.assertEqual(calls["max_tokens"], 128)
         self.assertIn("基础上下文", calls["context"])
         self.assertEqual(calls["context"], "基础上下文")

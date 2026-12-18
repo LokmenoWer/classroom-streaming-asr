@@ -19,6 +19,11 @@ import numpy as np
 import websockets
 from websockets.asyncio.server import serve
 
+if __package__:
+    from .transcript_format import format_transcript, segment_delta
+else:
+    from transcript_format import format_transcript, segment_delta
+
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
 CONFIG_PATH = ROOT.parent / "config.json"
@@ -180,7 +185,7 @@ class QwenCorrector:
         with self.lock:
             result = self.model.transcribe(
                 audio=(audio, SAMPLE_RATE),
-                language="Chinese",
+                language=None,
                 context=context,
             )
         return result[0].text.strip()
@@ -216,7 +221,7 @@ class MLXQwenCorrector:
         # Feeding previous transcripts back into short or silent clips causes echoes.
         context = self.context
         result = self.executor.submit(
-            self.model.transcribe, audio, language="Chinese", context=context, max_tokens=128,
+            self.model.transcribe, audio, language=None, context=context, max_tokens=128,
         ).result()
         text = result.text.strip()
         # On silence the model can return the prompt itself, including punctuation variants.
@@ -322,6 +327,7 @@ class AsrServer:
                 else:
                     corrected = draft
                     log.info("本段沿用快速草稿，字数=%d", len(draft))
+                corrected = segment_delta(session.final_text, format_transcript(corrected))
                 session.final_text += corrected
                 session.pending_text = session.pending_text[len(draft):]
                 await self.send_snapshot(
@@ -340,6 +346,7 @@ class AsrServer:
                     np.zeros(SAMPLE_RATE // 2, dtype="<i2").tobytes(),
                     True,
                 )
+                final_text = segment_delta(session.draft_text, final_text)
                 session.draft_text += final_text
                 await self.send_snapshot(websocket, session, final_text, False, "draft", send)
                 self.queue_correction(session)
@@ -441,6 +448,7 @@ class AsrServer:
                     session.wav.writeframesraw(message)
                     session.samples += len(message) // 2
                     text = await asyncio.to_thread(self.recognizer.recognize, session, message)
+                    text = segment_delta(session.draft_text, text)
                     session.draft_text += text
                     if text:
                         await self.send_snapshot(websocket, session, text)
