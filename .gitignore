@@ -18,3 +18,8 @@ android/app/build/
 android/build/
 *.jks
 *.keystore
+ios/DerivedData/
+ios/build/
+ios/**/xcuserdata/
+server/recordings-local/
+/.asr-tuning-backup.json

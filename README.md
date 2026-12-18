@@ -1,12 +1,12 @@
 # Classroom Streaming ASR
 
-中文课堂实时语音转录系统。Android App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
+中文课堂实时语音转录系统。Android 或 iOS App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
-- **Paraformer Streaming**：CPU 上生成约 480ms 延迟的快速草稿。
-- **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 结合上下文校正短句并补充标点。
+- **Paraformer Streaming**：默认每 300ms 音频更新一次草稿，出字时间还取决于语音和推理耗时。
+- **Qwen3-ASR-1.7B**：在电脑上自动识别语种，校正草稿并补充标点。常见中英文口述数字会转为阿拉伯数字，如“第四十二页”转为“第42页”。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
-- **阅读友好**：输入、移动光标或滚动阅读后，空闲 5 秒才自动回到最新行。
+- **阅读友好**：Android 在交互结束 5 秒后自动跟随。iOS 回看前文后可点“回到最新”。
 - **本地留存**：每次会话保存 16kHz 单声道 PCM16 WAV 和 UTF-8 TXT。
 
 ## 直接安装 APK
@@ -23,20 +23,22 @@
 ## 工作原理
 
 ```text
-Android 麦克风
+手机麦克风
     │ 16kHz / 单声道 / PCM16 / WebSocket
     ▼
 电脑 WebSocket 服务
     ├─ Paraformer Streaming → 快速草稿
-    ├─ Qwen3-ASR-1.7B     → 短句上下文校正
+    ├─ Qwen3-ASR-1.7B     → 分段校正
     └─ recordings/        → WAV + 人工修改后的 TXT
 ```
 
-Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责纠正识别错误。本项目使用 Qwen 重新识别短句来提高准确率。
+Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责纠正识别错误。本项目使用 Qwen 重新识别整段语音来提高准确率。
+
+iOS 在 `start` 中声明 `compact_text: true` 后，实时消息只传校正增量和待定稿文字，暂停和结束时仍返回全文。旧客户端继续接收全文。
 
 ## 环境要求
 
-### 电脑
+### Windows 电脑
 
 - Windows 10 / 11（已在 Windows 11 验证）
 - Python 3.11
@@ -51,7 +53,7 @@ Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责
 - Android Build Tools 34.0.0
 - 项目附带 Gradle Wrapper，不需要单独安装 Gradle
 
-### 手机
+### Android 手机
 
 - Android 8.0（API 26）或更高版本
 - 麦克风权限
@@ -66,7 +68,12 @@ cd classroom-streaming-asr
 
 ## 2. 创建 Python 环境并安装依赖
 
-在项目根目录执行：
+**macOS 14+** 安装 Python 3.11 或 3.12 后执行 `bash scripts/setup_macos.sh`，也可直接双击 `启动服务.command` 自动安装。安装脚本会在缺少配置时生成带随机令牌的 `config.json`。按第 4 节编辑已有文件即可。
+
+- Apple Silicon 默认用 MLX，首次启动下载 `mlx-community/Qwen3-ASR-1.7B-bf16`，可跳到第 4 节。可选的 `mlx_model` 支持本地目录。默认将解码器线性层量化为 8 位，限制缓存为 256 MiB，设置 `mlx_int8` 为 `false` 可关闭两项优化。
+- Intel Mac 使用 PyTorch，请按第 3 节下载模型，将命令中的 `.venv/Scripts/` 换成 `.venv/bin/`。
+
+**Windows** 在项目根目录执行以下命令。
 
 ```bash
 python -m venv .venv
@@ -97,7 +104,7 @@ python -m venv .venv
 
 ## 4. 创建全局配置
 
-复制示例配置：
+缺少 `config.json` 时复制示例配置。已有配置可跳过这一步。
 
 ```bash
 cp config.example.json config.json
@@ -137,6 +144,8 @@ Copy-Item config.example.json config.json
 | `silence_seconds` | 触发校正的静音时长 |
 | `silence_threshold` | 静音 RMS 阈值，教室噪声大时可适当调整 |
 
+可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx` 或 `pytorch`。使用 PyTorch 时可用 `qwen_device` 指定设备。
+
 可以用下面的命令生成随机令牌：
 
 ```bash
@@ -147,7 +156,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ## 5. 启动电脑服务
 
-Windows 双击：
+Mac 双击 `启动服务.command`。Windows 双击：
 
 ```text
 启动服务.bat
@@ -170,12 +179,18 @@ http://127.0.0.1:14514/health
 ```json
 {
   "status": "ok",
-  "draft": "Paraformer 480ms CPU",
+  "draft": "Paraformer 300ms cpu",
   "corrector": "Qwen3-ASR-1.7B cuda:0"
 }
 ```
 
-## 6. 配置 Android SDK 并编译 APK
+### 可选的本机调优
+
+缓存好两个模型，断开手机后双击 Windows 的 `性能调优.bat` 或 Mac 的 `性能调优.command`。需安装带 Tk 的 Python，显存不足时请先退出服务。
+
+选择至少 7.2 秒的中文讲话 WAV，默认使用最近的录音。可“仅检测”后查看首字估算、推理耗时和草稿与校正文字的一致度，或直接“检测并应用”。录音仅在本机处理。工具只改草稿窗口、线程数和四项断句参数，可恢复上次配置。全部客户端断开后，下次连接生效。
+
+## 6A. 配置 Android SDK 并编译 APK
 
 复制 Android 本机配置：
 
@@ -214,17 +229,25 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 公开 APK 会在首次启动时要求填写服务器设置。正式发布包可以从 GitHub Releases 下载，源码仓库不包含 APK 文件。
 
+## 6B. 编译并安装 iOS App
+
+用 Xcode 16+ 打开 `ios/ClassroomASR.xcodeproj`，选择签名团队和 iOS 16+ 设备，按需修改 Bundle ID 后运行。首次填写服务器地址和令牌，允许麦克风及本地网络访问。
+
+点“开始转录”后可锁屏或切换应用。点“编辑已校正文字”时录音继续，新增内容会保留。暂停后可编辑全文、继续或保存。通话中断后可手动继续。
+
+断网时自动重连，最多在内存保留两分钟未发音频，达到上限后暂停。联网后可继续或保存并补发。重连会另存 WAV，最后保存的 TXT 包含全文。断线处可能少量遗漏或重复。退出进程或选“仅本机结束”会丢失未发音频，请先分享文稿。
+
 ## 7. 让手机连接电脑
 
 ### 同一局域网
 
-1. 在电脑执行 `ipconfig`，找到局域网 IPv4 地址。
+1. Windows 执行 `ipconfig`，Mac 在“系统设置 → 网络”中查看局域网 IPv4 地址。
 2. 将 `config.json` 的 `serverUrl` 设置为：
    ```text
    ws://电脑局域网IP:14514/ws
    ```
 3. 在 App 右上角齿轮中填入相同地址，无需重新编译。
-4. 确保 Windows 防火墙允许 Python 或 TCP 14514 入站。
+4. 确保电脑防火墙允许 Python 或 TCP 14514 入站。
 
 不要使用 `127.0.0.1` 作为手机访问地址，除非是在本机模拟器或明确配置了端口转发。
 
@@ -239,7 +262,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 不要在公开渠道泄露 `config.json` 或访问令牌。
 
-## 使用方法
+## 使用方法（Android）
 
 1. 首次打开时填写服务器地址和令牌；以后可点击右上角齿轮修改。
 2. 点击“开始使用麦克风转录”，允许麦克风和通知权限。
@@ -247,7 +270,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 4. 已校正的前文可直接修改；实时尾部在校正后开放编辑。
 5. 点击“暂停”等待当前片段完成，可以编辑全文。
 6. 选择“继续转录”追加内容，或点击“保存”写入最终版本。
-7. 结果位于 `server/recordings/`：
+7. 结果位于 `server/recordings/`（目录不可写时使用 `server/recordings-local/`）：
    - `.wav`：原始课堂录音，不包含暂停期间的空白。
    - `.txt`：包含人工修改的最终文字。
 
@@ -281,11 +304,11 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 ### 识别一直出草稿但长时间不校正
 
-连续讲话时最长约 12 秒校正一次。如果环境噪声较大，`silence_threshold` 可能把静音判断为讲话，可适当调整阈值或增大 `max_segment_seconds` 附近的参数进行测试。
+默认到 10 秒开始寻找停顿，所需的静音时长从 650ms 逐渐缩短，最迟 20 秒切分。暂停或停止会立即提交尾段。旧配置沿用原值，可对照 `config.example.json` 调整。
 
 ### 修改配置后哪端需要重启
 
-- 修改模型、切句或服务端口：重启 Python 服务。
+- 修改模型或服务端口：重启 Python 服务。
 - 修改服务端 `token`：重启 Python 服务，并在 App 齿轮设置中同步修改。
 - 修改 App 的 `serverUrl` 或 `token`：在齿轮设置中修改，下次开始转录时生效，无需重新构建。
 - 修改 `context`：重启 Python 服务即可。
@@ -295,6 +318,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 ```text
 .
 ├── android/                 # 原生 Android App 与 Gradle Wrapper
+├── ios/                     # 原生 iOS App 与 Xcode 工程
 ├── server/
 │   ├── asr_server.py        # WebSocket、双模型识别、暂停/继续/保存
 │   ├── requirements.txt     # Python 依赖
@@ -326,4 +350,4 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 项目源码使用 [MIT License](LICENSE)。
 
-FunASR、Qwen、PyTorch、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
+FunASR、Qwen、PyTorch、MLX、qwen3-asr-mlx、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
