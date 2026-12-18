@@ -18,3 +18,9 @@ android/app/build/
 android/build/
 *.jks
 *.keystore
+ios/DerivedData/
+ios/build/
+ios/.build/
+**/xcuserdata/
+*.xcuserstate
+server/recordings-local/

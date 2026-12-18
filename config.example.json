@@ -6,6 +6,8 @@
   "streaming_device": "cpu",
   "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
   "qwen_model": "server/models/Qwen3-ASR-1.7B",
+  "qwen_backend": "auto",
+  "mlx_model": "mlx-community/Qwen3-ASR-1.7B-bf16",
   "context": "中文大学课堂，准确转写老师原话，注意数字、日期和学科术语。",
   "min_segment_seconds": 3.0,
   "max_segment_seconds": 12.0,

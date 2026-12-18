@@ -1,0 +1,123 @@
+import asyncio
+import json
+import shutil
+import sys
+import unittest
+import wave
+from pathlib import Path
+
+import numpy as np
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SERVER_DIR))
+
+import asr_server
+
+TEST_FILES = SERVER_DIR.parent / "tools" / "protocol-test-recordings"
+
+
+class FakeRecognizer:
+    device = "cpu"
+
+    def recognize(self, session, pcm, is_final=False):
+        return "" if is_final else "草稿"
+
+
+class FakeCorrector:
+    backend = "mlx"
+    device = "mlx"
+
+    def correct(self, session, pcm):
+        return "校正"
+
+
+class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        shutil.rmtree(TEST_FILES, ignore_errors=True)
+        TEST_FILES.mkdir(parents=True)
+        self.old_recordings = asr_server.RECORDINGS
+        asr_server.RECORDINGS = TEST_FILES
+        self.app = object.__new__(asr_server.AsrServer)
+        self.app.config = {
+            "token": "integration-token",
+            "silence_threshold": 0.006,
+            "min_segment_seconds": 0.2,
+            "max_segment_seconds": 0.2,
+            "silence_seconds": 0.1,
+        }
+        self.app.recognizer = FakeRecognizer()
+        self.app.corrector = FakeCorrector()
+        self.server = await serve(self.app.handle, "127.0.0.1", 0, ping_interval=None)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.close()
+        await self.server.wait_closed()
+        asr_server.RECORDINGS = self.old_recordings
+        shutil.rmtree(TEST_FILES, ignore_errors=True)
+
+    def uri(self, token="integration-token"):
+        return f"ws://127.0.0.1:{self.port}/ws?token={token}"
+
+    async def receive(self, websocket):
+        message = await asyncio.wait_for(websocket.recv(), timeout=2)
+        return json.loads(message)
+
+    async def receive_until(self, websocket, message_type, stage=None):
+        for _ in range(20):
+            data = await self.receive(websocket)
+            if data.get("type") == message_type and (stage is None or data.get("stage") == stage):
+                return data
+        self.fail(f"未收到消息 type={message_type}, stage={stage}")
+
+    async def test_full_capture_pause_resume_and_save_protocol(self):
+        pcm = np.full(8000, 100, dtype="<i2").tobytes()
+        async with connect(self.uri()) as websocket:
+            await websocket.send(json.dumps({
+                "type": "start", "sample_rate": 16000, "channels": 1, "encoding": "pcm16",
+            }))
+            self.assertEqual(await self.receive(websocket), {"type": "ready"})
+
+            await websocket.send(pcm)
+            draft = await self.receive_until(websocket, "text", "draft")
+            self.assertEqual(draft["text"], "草稿")
+            corrected = await self.receive_until(websocket, "text", "corrected")
+            self.assertEqual(corrected["text"], "校正")
+            self.assertEqual(corrected["transcript"], "校正")
+
+            await websocket.send(json.dumps({"type": "pause"}))
+            paused = await self.receive_until(websocket, "paused")
+            self.assertEqual(paused["transcript"], "校正")
+            recording = paused["recording"]
+
+            await websocket.send(json.dumps({"type": "resume", "text": "人工修改"}))
+            self.assertEqual(await self.receive(websocket), {"type": "ready"})
+            await websocket.send(pcm)
+            await self.receive_until(websocket, "text", "corrected")
+
+            await websocket.send(json.dumps({"type": "pause"}))
+            await self.receive_until(websocket, "paused")
+            await websocket.send(json.dumps({"type": "save", "text": "最终文字"}))
+            done = await self.receive_until(websocket, "done")
+            self.assertEqual(done["transcript"], "最终文字")
+            self.assertEqual(done["recording"], recording)
+
+        self.assertEqual((TEST_FILES / f"{recording}.txt").read_text(encoding="utf-8"), "最终文字")
+        with wave.open(str(TEST_FILES / f"{recording}.wav"), "rb") as recording_wav:
+            self.assertEqual(recording_wav.getnchannels(), 1)
+            self.assertEqual(recording_wav.getsampwidth(), 2)
+            self.assertEqual(recording_wav.getframerate(), 16000)
+            self.assertEqual(recording_wav.getnframes(), 16000)
+
+    async def test_invalid_token_closes_with_4401(self):
+        async with connect(self.uri("wrong-token")) as websocket:
+            with self.assertRaises(ConnectionClosedError) as caught:
+                await websocket.recv()
+            self.assertEqual(caught.exception.rcvd.code, 4401)
+
+
+if __name__ == "__main__":
+    unittest.main()

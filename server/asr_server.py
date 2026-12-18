@@ -2,10 +2,13 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import secrets
 import struct
+import sys
 import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
@@ -42,6 +45,8 @@ def load_config():
         "streaming_device": "cpu",
         "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
         "qwen_model": str(ROOT / "models" / "Qwen3-ASR-1.7B"),
+        "qwen_backend": "auto",
+        "mlx_model": "mlx-community/Qwen3-ASR-1.7B-bf16",
         "context": "中文大学课堂，准确记录老师原话，注意数字、日期和学科术语。",
         "min_segment_seconds": 3.0,
         "max_segment_seconds": 12.0,
@@ -101,6 +106,11 @@ class StreamingRecognizer:
         self.device = device
         self.lock = threading.Lock()
         log.info("正在加载 480ms 快速草稿模型，device=%s", device)
+        cached = Path(os.environ["MODELSCOPE_CACHE"]) / "models" / model_name
+        if not Path(model_name).exists() and all(
+            (cached / name).is_file() for name in ("configuration.json", "config.yaml", "model.pt")
+        ):
+            model_name = str(cached.resolve())
         self.model = AutoModel(
             model=model_name,
             device=device,
@@ -126,15 +136,29 @@ class StreamingRecognizer:
 
 
 class QwenCorrector:
-    def __init__(self, model_path: str, context: str):
+    backend = "pytorch"
+
+    def __init__(self, model_path: str, context: str, device: str | None = None):
         import torch
         from qwen_asr import Qwen3ASRModel
 
         self.context = context
         self.lock = threading.Lock()
-        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
-        log.info("正在加载 Qwen3-ASR 高精度校正模型，device=%s", self.device)
+        if device:
+            self.device = device
+        elif torch.cuda.is_available():
+            self.device = "cuda:0"
+        elif sys.platform == "darwin" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            self.device = "mps"
+        else:
+            self.device = "cpu"
+        if self.device.startswith("cuda"):
+            dtype = torch.bfloat16
+        elif self.device == "mps":
+            dtype = torch.float16
+        else:
+            dtype = torch.float32
+        log.info("正在加载 Qwen3-ASR 高精度校正模型，backend=pytorch，device=%s", self.device)
         self.model = Qwen3ASRModel.from_pretrained(
             model_path,
             dtype=dtype,
@@ -162,16 +186,80 @@ class QwenCorrector:
         return result[0].text.strip()
 
 
+class MLXQwenCorrector:
+    backend = "mlx"
+    device = "mlx"
+
+    def __init__(self, model_path: str, context: str):
+        self.context = context
+        # MLX streams are thread-local. Import, load and infer on one persistent thread.
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-asr")
+        try:
+            self.model = self.executor.submit(self._load, model_path).result()
+        except BaseException:
+            self.executor.shutdown()
+            raise
+
+    @staticmethod
+    def _load(model_path):
+        from qwen3_asr_mlx import Qwen3ASR
+
+        log.info("正在加载 Qwen3-ASR 高精度校正模型，backend=mlx，model=%s", model_path)
+        model = Qwen3ASR.from_pretrained(model_path)
+        log.info("Qwen3-ASR MLX 高精度校正模型加载完成")
+        return model
+
+    def correct(self, session: Session, pcm: bytes) -> str:
+        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        if audio.size < SAMPLE_RATE // 4:
+            return ""
+        # Feeding previous transcripts back into short or silent clips causes echoes.
+        context = self.context
+        result = self.executor.submit(
+            self.model.transcribe, audio, language="Chinese", context=context, max_tokens=128,
+        ).result()
+        text = result.text.strip()
+        # On silence the model can return the prompt itself, including punctuation variants.
+        normalized = "".join(c for c in text if c.isalnum())
+        prompt = "".join(c for c in context if c.isalnum())
+        if prompt and normalized and (normalized == prompt or (len(normalized) >= 6 and normalized in prompt)):
+            return ""
+        return text
+
+
+def select_qwen_backend(config, system: str | None = None, machine: str | None = None) -> str:
+    backend = str(config.get("qwen_backend", "auto")).lower()
+    if backend == "auto":
+        system = system or sys.platform
+        machine = machine or platform.machine()
+        return "mlx" if system == "darwin" and machine == "arm64" else "pytorch"
+    if backend not in {"pytorch", "mlx"}:
+        raise ValueError(f"未知 qwen_backend：{backend}，可选 auto、pytorch、mlx")
+    return backend
+
+
+def create_corrector(config):
+    backend = select_qwen_backend(config)
+    context = config.get("context", "中文课堂，准确记录老师原话。")
+    if backend == "mlx":
+        model = str(config.get("mlx_model", "mlx-community/Qwen3-ASR-1.7B-bf16"))
+        model_path = Path(model)
+        if model_path.is_absolute():
+            model = str(model_path)
+        elif model.startswith(".") or model.startswith("server/") or (ROOT.parent / model_path).exists():
+            model = str((ROOT.parent / model_path).resolve())
+        return MLXQwenCorrector(model, context)
+
+    qwen_model = Path(config.get("qwen_model", "server/models/Qwen3-ASR-1.7B"))
+    if not qwen_model.is_absolute():
+        qwen_model = (ROOT.parent / qwen_model).resolve()
+    return QwenCorrector(str(qwen_model), context, config.get("qwen_device"))
+
+
 class AsrServer:
     def __init__(self, config):
         self.config = config
-        qwen_model = Path(config.get("qwen_model", "server/models/Qwen3-ASR-1.7B"))
-        if not qwen_model.is_absolute():
-            qwen_model = (ROOT.parent / qwen_model).resolve()
-        self.corrector = QwenCorrector(
-            str(qwen_model),
-            config.get("context", "中文课堂，准确记录老师原话。"),
-        )
+        self.corrector = create_corrector(config)
         self.recognizer = StreamingRecognizer(
             config["model"], config.get("streaming_device", "cpu"))
 
@@ -229,13 +317,15 @@ class AsrServer:
                 except Exception:
                     log.exception("Qwen 校正失败，本段保留快速草稿")
                     corrected = ""
-                if not corrected:
+                if corrected:
+                    log.info("完成一段高精度校正，本段字数=%d", len(corrected))
+                else:
                     corrected = draft
+                    log.info("本段沿用快速草稿，字数=%d", len(draft))
                 session.final_text += corrected
                 session.pending_text = session.pending_text[len(draft):]
                 await self.send_snapshot(
                     websocket, session, corrected, True, "corrected", send)
-                log.info("完成一段高精度校正，本段字数=%d", len(corrected))
             finally:
                 session.correction_queue.task_done()
 
@@ -364,10 +454,11 @@ class AsrServer:
                     if data.get("sample_rate") != SAMPLE_RATE or data.get("channels") != 1:
                         await websocket.send(json.dumps({"type": "error", "message": "仅支持 16kHz 单声道 PCM16"}))
                         continue
-                    RECORDINGS.mkdir(exist_ok=True)
+                    recordings = getattr(self, "recordings", RECORDINGS)
+                    recordings.mkdir(exist_ok=True)
                     name = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
-                    session.text_path = RECORDINGS / f"{name}.txt"
-                    session.wav = wave.open(str(RECORDINGS / f"{name}.wav"), "wb")
+                    session.text_path = recordings / f"{name}.txt"
+                    session.wav = wave.open(str(recordings / f"{name}.wav"), "wb")
                     session.wav.setnchannels(1)
                     session.wav.setsampwidth(2)
                     session.wav.setframerate(SAMPLE_RATE)
@@ -397,14 +488,19 @@ class AsrServer:
             log.info("客户端已断开：%s", remote)
 
     async def run(self):
-        RECORDINGS.mkdir(exist_ok=True)
+        self.recordings = RECORDINGS
+        if self.recordings.is_dir() and not os.access(self.recordings, os.W_OK):
+            self.recordings = ROOT / "recordings-local"
+            log.warning("原录音目录不可写，新录音将保存至 %s", self.recordings)
+        self.recordings.mkdir(exist_ok=True, mode=0o700)
 
         async def health(connection, request):
             if request.path == "/health":
                 body = json.dumps({
                     "status": "ok",
-                    "draft": "Paraformer 480ms CPU",
+                    "draft": "Paraformer 480ms " + self.recognizer.device,
                     "corrector": "Qwen3-ASR-1.7B " + self.corrector.device,
+                    "corrector_backend": self.corrector.backend,
                 }, ensure_ascii=False)
                 return connection.respond(HTTPStatus.OK, body + "\n")
             return None
@@ -419,7 +515,7 @@ class AsrServer:
             ping_timeout=30,
         ):
             log.info("服务已启动：ws://%s:%d/ws", self.config["host"], self.config["port"])
-            log.info("录音与文字保存目录：%s", RECORDINGS)
+            log.info("录音与文字保存目录：%s", self.recordings)
             await asyncio.Future()
 
 
