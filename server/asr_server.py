@@ -32,10 +32,10 @@ DRAFT_WINDOWS = {300: [0, 5, 3], 360: [0, 6, 3], 480: [0, 8, 4]}
 DEFAULT_THREADS = 1 if sys.platform == "darwin" and platform.machine() == "arm64" else 4
 FRAME_BYTES = SAMPLE_RATE // 100 * 2  # 10 ms of mono PCM16
 SEGMENT_DEFAULTS = {
-    "min_segment_seconds": 1.5,
-    "max_segment_seconds": 5.0,
-    "silence_seconds": 0.25,
-    "silence_threshold": 0.012,
+    "min_segment_seconds": 10.0,
+    "max_segment_seconds": 20.0,
+    "silence_seconds": 0.65,
+    "silence_threshold": 0.006,
 }
 os.environ.setdefault("MODELSCOPE_CACHE", str(ROOT / "models"))
 
@@ -200,7 +200,7 @@ class QwenCorrector:
             dtype=dtype,
             device_map=self.device,
             max_inference_batch_size=1,
-            max_new_tokens=128,
+            max_new_tokens=256,
             local_files_only=True,
             low_cpu_mem_usage=True,
         )
@@ -273,7 +273,10 @@ class MLXQwenCorrector:
             return ""
         # Feeding previous transcripts back into short or silent clips causes echoes.
         context = self.context
-        result = self.model.transcribe(audio, language=None, context=context, max_tokens=128)
+        result = self.model.transcribe(
+            audio, language=None, context=context,
+            max_tokens=256 if audio.size > 8 * SAMPLE_RATE else 128,
+        )
         text = result.text.strip()
         # On silence the model can return the prompt itself, including punctuation variants.
         normalized = "".join(c for c in text if c.isalnum())
@@ -378,11 +381,35 @@ class AsrServer:
                 session.silence_samples += frame.size
             else:
                 session.silence_samples = 0
-            if len(segment) >= maximum or (len(segment) >= minimum and session.silence_samples >= quiet):
+            if len(segment) < min(minimum, maximum):
+                continue
+            # Prefer long pauses first. As the deadline approaches, accept
+            # shorter gaps so a hard cut is less likely to split a word.
+            remaining = (maximum - len(segment)) / max(1, maximum - minimum)
+            required = min(quiet, max(SAMPLE_RATE // 8, round(quiet * remaining)))
+            if len(segment) >= maximum or session.silence_samples >= required:
                 yield pcm[start:end], True
                 start = end
         if start < len(pcm):
             yield pcm[start:], False
+
+    async def process_draft(self, websocket, session: Session, part: bytes, cut: bool, send=True):
+        # Flush the recognizer's lookahead into the same correction as its audio.
+        # Otherwise a late syllable can reappear in the next draft or fallback.
+        blocks = [(session.draft_input(part), False)]
+        if cut:
+            blocks.append((session.draft_input(bytes(SAMPLE_RATE), final=True), True))
+        for block, final in blocks:
+            if not block:
+                continue
+            text = await asyncio.to_thread(self.recognizer.recognize, session, block, final)
+            if text:
+                text = segment_delta(session.draft_text, text)
+                session.draft_text += text
+                await self.send_snapshot(websocket, session, text, send=send)
+        if cut:
+            session.cache = {}
+            await self.queue_correction(session)
 
     async def queue_correction(self, session: Session):
         if not session.segment_audio:
@@ -408,7 +435,7 @@ class AsrServer:
                 except Exception:
                     log.exception("Qwen 校正失败，本段保留快速草稿")
                     corrected = ""
-                if corrected:
+                if corrected and any(c.isalnum() for c in corrected):
                     log.info("完成一段高精度校正，本段字数=%d", len(corrected))
                 else:
                     corrected = draft
@@ -428,16 +455,7 @@ class AsrServer:
             if session.started and session.samples:
                 # At an exact cut the queued correction already covers the tail.
                 if session.segment_audio:
-                    final_text = await asyncio.to_thread(
-                        self.recognizer.recognize,
-                        session,
-                        session.draft_input(bytes(SAMPLE_RATE), final=True),
-                        True,
-                    )
-                    final_text = segment_delta(session.draft_text, final_text)
-                    session.draft_text += final_text
-                    await self.send_snapshot(websocket, session, final_text, False, "draft", send)
-                    await self.queue_correction(session)
+                    await self.process_draft(websocket, session, b"", True, send)
                 if session.correction_task:
                     await session.correction_queue.join()
         finally:
@@ -546,15 +564,7 @@ class AsrServer:
                     session.wav.writeframesraw(message)
                     session.samples += len(message) // 2
                     for part, cut in self.audio_parts(session, message):
-                        block = session.draft_input(part)
-                        if block:
-                            text = await asyncio.to_thread(self.recognizer.recognize, session, block)
-                            if text:
-                                text = segment_delta(session.draft_text, text)
-                                session.draft_text += text
-                                await self.send_snapshot(websocket, session, text)
-                        if cut:
-                            await self.queue_correction(session)
+                        await self.process_draft(websocket, session, part, cut)
                     continue
 
                 data = json.loads(message)

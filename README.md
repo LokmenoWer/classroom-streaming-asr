@@ -3,7 +3,7 @@
 中文课堂实时语音转录系统。Android / iOS App 采集麦克风音频，Windows / macOS 电脑在本地完成识别，不依赖云端 ASR API。
 
 - **Paraformer Streaming**：默认每积累 300ms 音频生成一次草稿，实际出字还取决于语音内容和推理耗时。
-- **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 或 Apple Silicon Metal，结合上下文校正短句并补充标点。
+- **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 或 Apple Silicon Metal，结合较长的语音上下文校正草稿并补充标点。
 - **中英文与数字**：Qwen 按音频片段自动识别语言。校正后，常见日期、页码、小数、百分比和逐位读出的编号会转为阿拉伯数字，例如 `第42页`、`3.14%`、`0123`。快速草稿仍以中文为主，手动编辑的文字不会再次转换。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
@@ -31,7 +31,7 @@ Android / iOS 麦克风
     ▼
 Windows / macOS WebSocket 服务
     ├─ Paraformer Streaming → 快速草稿
-    ├─ Qwen3-ASR-1.7B     → 短句上下文校正
+    ├─ Qwen3-ASR-1.7B     → 连续语音校正
     └─ recordings/        → WAV + 人工修改后的 TXT
 ```
 
@@ -178,7 +178,7 @@ Copy-Item config.example.json config.json
 | `context` | 课堂领域和术语提示，可按课程修改 |
 | `min_segment_seconds` | 静音触发校正的最短分段 |
 | `max_segment_seconds` | 连续讲话时的最长校正分段 |
-| `silence_seconds` | 触发校正的静音时长 |
+| `silence_seconds` | 最短分段处需要的静音时长，接近最长分段时逐渐缩短 |
 | `silence_threshold` | 静音 RMS 阈值，教室噪声大时可适当调整 |
 
 可以用下面的命令生成随机令牌：
@@ -383,7 +383,9 @@ MLX 模型下载失败时，可先执行第 3 节的手动下载命令，并把 
 
 ### 识别一直出草稿但长时间不校正
 
-默认按 10ms 音频帧检测静音。每段满 1.5 秒且末尾连续 250ms 的 RMS 低于 0.012 时送去校正，连续讲话时每 5 秒送一次。显示定稿还需等待模型推理。轻声讲话频繁断句时可调低 `silence_threshold`。若术语常被截断，可增大 `max_segment_seconds`。已有配置请同步修改 `config.json` 并重启服务。
+快速草稿默认仍按 300 毫秒窗口识别。高精度校正默认积累 10 秒音频后开始寻找停顿，每 10 毫秒检测一次 RMS。起初需要连续 650 毫秒低于 0.006，之后逐渐放宽至约 130 毫秒。连续讲话没有合适停顿时，最迟在 20 秒切分。暂停或停止会立即提交尾段。定稿还需等待模型推理，短暂停顿期间可以继续看草稿。
+
+升级时，已有的 `config.json` 会保留自定义设置。如仍使用旧版 1.5～5 秒分段，请将四项分段参数同步为 `config.example.json` 中的值并重启服务。轻声讲话频繁断句时可调低 `silence_threshold`。
 
 ### 修改配置后哪端需要重启
 

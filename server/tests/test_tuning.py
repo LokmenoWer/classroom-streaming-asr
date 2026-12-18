@@ -66,6 +66,9 @@ class TuningTests(unittest.TestCase):
         rms = np.tile([0.005, 0.03], 500)
         choice = tuning.recommend(rows, rms, 1.2)
         self.assertEqual((choice["draft_ms"], choice["draft_threads"]), (360, 2))
+        self.assertGreaterEqual(choice["min_segment_seconds"], 10)
+        self.assertGreaterEqual(choice["max_segment_seconds"], 20)
+        self.assertGreaterEqual(choice["silence_seconds"], 0.55)
         for candidates, elapsed in [(rows, 8), (rows[:1], 1), ([dict(rows[0], match=0)], 1)]:
             with self.assertRaises(ValueError):
                 tuning.recommend(candidates, rms, elapsed)

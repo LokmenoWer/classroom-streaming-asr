@@ -97,6 +97,7 @@ class MLXCorrectorTests(unittest.TestCase):
         fake_module = SimpleNamespace(Qwen3ASR=FakeQwen3ASR)
         with patch.dict(sys.modules, {"qwen3_asr_mlx": fake_module}):
             corrector = asr_server.MLXQwenCorrector("model", "基础上下文")
+            self.addCleanup(corrector.executor.shutdown)
             session = asr_server.Session(final_text="前一段")
             pcm = (np.full(8000, 16384, dtype="<i2")).tobytes()
             result = corrector.correct(session, pcm)
@@ -109,6 +110,8 @@ class MLXCorrectorTests(unittest.TestCase):
         self.assertEqual(calls["context"], "基础上下文")
         self.assertEqual(calls["audio"].dtype, np.float32)
         np.testing.assert_allclose(calls["audio"], 0.5)
+        corrector.correct(session, pcm * 40)
+        self.assertEqual(calls["max_tokens"], 256)
 
     def test_prompt_echo_falls_back_to_draft(self):
         model = Mock()

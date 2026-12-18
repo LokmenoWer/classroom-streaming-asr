@@ -100,10 +100,11 @@ def recommend(rows, rms, seconds):
     edges = np.diff(np.r_[0, (rms < threshold).astype(int), 0])
     gaps = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
     gaps = gaps[(gaps >= 15) & (gaps <= 80)]
-    quiet = float(np.clip(np.median(gaps)*0.008 if gaps.size else 0.25, 0.2, 0.45))
+    quiet = float(np.clip(np.percentile(gaps, 75)*0.015 if gaps.size else 0.65, 0.55, 0.85))
+    defaults = asr.SEGMENT_DEFAULTS
     return dict(draft_ms=winner["ms"], draft_threads=winner["threads"],
-                min_segment_seconds=round(min(4.0, max(1.5, seconds*1.4)), 1),
-                max_segment_seconds=round(min(12.0, max(4.0, seconds*3.5)), 1),
+                min_segment_seconds=round(min(12.0, max(defaults["min_segment_seconds"], seconds*1.7)), 1),
+                max_segment_seconds=round(min(22.0, max(defaults["max_segment_seconds"], seconds*3.5)), 1),
                 silence_seconds=round(quiet, 2), silence_threshold=round(threshold, 4))
 
 

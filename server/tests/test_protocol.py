@@ -175,8 +175,8 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_cuts_are_independent_of_packet_size(self):
         self.app.config = {}
         speech = np.full(16000, 3000, dtype="<i2").tobytes()
-        quiet = np.full(4000, 300, dtype="<i2").tobytes()
-        audio = speech + quiet * 2 + speech * 5 + speech[:500]
+        quiet = np.full(16000, 100, dtype="<i2").tobytes()
+        audio = speech * 9 + quiet + speech * 20 + speech[:500]
         for size in (274, 2730, len(audio)):
             session = asr_server.Session()
             segments = []
@@ -187,15 +187,35 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     if cut:
                         await self.app.queue_correction(session)
                         segments.append(session.correction_queue.get_nowait()[0])
-            self.assertEqual(segments, [speech + quiet * 2, speech * 5])
+            self.assertEqual(segments, [speech * 9 + quiet, speech * 20])
             self.assertEqual(session.segment_audio, speech[:500])
             self.assertEqual(b"".join(drafts), audio)
 
     async def test_short_pause_does_not_cut(self):
         self.app.config = {}
         speech = np.full(32000, 3000, dtype="<i2").tobytes()
-        audio = speech + bytes(7680) + speech + bytes(8000)
-        self.assertEqual(list(self.app.audio_parts(asr_server.Session(), audio)), [(audio, True)])
+        audio = speech * 5 + bytes(8000) + speech + bytes(32000)
+        part, cut = next(self.app.audio_parts(asr_server.Session(), audio))
+        self.assertTrue(cut)
+        self.assertTrue(len(audio) - 32000 < len(part) < len(audio))
+
+    async def test_short_gap_accepted_near_deadline(self):
+        self.app.config = {}
+        speech = np.full(16000 * 18, 3000, dtype="<i2").tobytes()
+        part, cut = next(self.app.audio_parts(asr_server.Session(), speech + bytes(8000)))
+        self.assertTrue(cut)
+        self.assertGreater(len(part), len(speech))
+
+    async def test_punctuation_only_falls_back_to_complete_draft(self):
+        self.app.corrector.correct = lambda session, pcm: "。。"
+        self.app.recognizer.recognize = lambda session, pcm, final: "尾" if final else "开头"
+        async with connect(self.uri()) as ws:
+            await ws.send('{"type":"start","sample_rate":16000,"channels":1}')
+            await self.receive_until(ws, "ready")
+            await ws.send(bytes(32000))
+            await ws.send('{"type":"stop"}')
+            done = await self.receive_until(ws, "done")
+            self.assertEqual(done["transcript"], "开头尾开头尾")
 
     async def test_invalid_token_closes_with_4401(self):
         async with connect(self.uri("wrong-token")) as websocket:
