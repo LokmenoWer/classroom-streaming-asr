@@ -10,6 +10,8 @@
 - **阅读友好**：iOS 上回看前文时停止跟随，点击“回到最新”恢复。Android 在交互结束 5 秒后自动跟随。
 - **本地留存**：每次会话保存 16kHz 单声道 PCM16 WAV 和 UTF-8 TXT。
 
+新版 iOS 在 WebSocket 的 `start` 消息中发送 `compact_text: true`。服务端只在 `paused` 和 `done` 返回全文。实时 `text` 消息中，客户端追加 `corrected` 阶段的 `text`，并用 `pending_text` 和 `draft_text` 替换未定稿部分。旧客户端未声明此选项时仍会收到全文。音频继续使用无损 PCM16。
+
 ## 直接安装 Android APK
 
 可以从 [GitHub Releases](https://github.com/SoulGateKey/classroom-streaming-asr/releases/latest) 下载公开发布的 APK。
@@ -168,6 +170,7 @@ Copy-Item config.example.json config.json
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
 | `qwen_model` | PyTorch 版 Qwen 本地模型目录，支持相对项目根目录的路径 |
 | `qwen_backend` | 默认 `auto`：Apple Silicon 使用 `mlx`，其他平台使用 `pytorch` |
+| `mlx_int8` | 默认 `true`，仅对 MLX 解码器的线性层做 8 位量化，并将 MLX 可复用缓存限制在 256 MiB。量化可能改变个别识别结果，设为 `false` 后重启可恢复原始精度和默认缓存策略。 |
 | `mlx_model` | Apple Silicon 的 MLX 模型 ID 或本地目录 |
 | `qwen_device` | 可选 PyTorch 设备覆盖，如 `cuda:0`、`mps`、`cpu` |
 | `context` | 课堂领域和术语提示，可按课程修改 |

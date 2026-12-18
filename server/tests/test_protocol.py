@@ -112,6 +112,47 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recording_wav.getframerate(), 16000)
             self.assertEqual(recording_wav.getnframes(), 16000)
 
+    async def test_compact_updates_keep_full_pause_and_save(self):
+        async with connect(self.uri()) as ws:
+            await ws.send(json.dumps({"type": "start", "sample_rate": 16000,
+                                      "channels": 1, "compact_text": True}))
+            await self.receive_until(ws, "ready")
+            await ws.send(bytes(16000))
+            draft = await self.receive_until(ws, "text", "draft")
+            self.assertNotIn("transcript", draft)
+            self.assertEqual(draft["draft_text"], "草稿")
+            corrected = await self.receive_until(ws, "text", "corrected")
+            self.assertNotIn("transcript", corrected)
+            self.assertEqual(corrected["text"], "校正")
+            await ws.send('{"type":"pause"}')
+            self.assertEqual((await self.receive_until(ws, "paused"))["transcript"], "校正")
+            await ws.send('{"type":"save"}')
+            self.assertEqual((await self.receive_until(ws, "done"))["transcript"], "校正")
+
+    async def test_backpressure_preserves_fifo(self):
+        session = asr_server.Session()
+        for i in range(4):
+            session.segment_audio.extend(bytes([i, 0]))
+            await self.app.queue_correction(session)
+        session.segment_audio.extend(bytes([4, 0]))
+        blocked = asyncio.create_task(self.app.queue_correction(session))
+        await asyncio.sleep(0)
+        self.assertFalse(blocked.done())
+        for i in range(5):
+            pcm, _ = await asyncio.wait_for(session.correction_queue.get(), 1)
+            self.assertEqual(pcm, bytes([i, 0]))
+            session.correction_queue.task_done()
+        await blocked
+
+    def test_small_packets_flush_without_loss_or_duplication(self):
+        session = asr_server.Session()
+        pcm = np.arange(17023, dtype="<i2").tobytes()
+        blocks = [session.draft_input(pcm[i:i+2730]) for i in range(0, len(pcm), 2730)]
+        self.assertEqual([len(b) for b in blocks if b], [15360, 15360])
+        blocks.append(session.draft_input(bytes(16000), final=True))
+        self.assertEqual(b"".join(blocks), pcm + bytes(16000))
+        self.assertFalse(session.draft_pcm)
+
     async def test_invalid_token_closes_with_4401(self):
         async with connect(self.uri("wrong-token")) as websocket:
             with self.assertRaises(ConnectionClosedError) as caught:

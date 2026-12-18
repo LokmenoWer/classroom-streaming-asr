@@ -40,7 +40,7 @@ class BackendSelectionTests(unittest.TestCase):
                 "mlx_model": "mlx-community/Qwen3-ASR-1.7B-bf16",
                 "context": "课堂",
             })
-        factory.assert_called_once_with("mlx-community/Qwen3-ASR-1.7B-bf16", "课堂")
+        factory.assert_called_once_with("mlx-community/Qwen3-ASR-1.7B-bf16", "课堂", int8=True)
 
     def test_local_mlx_model_path_is_resolved_from_project_root(self):
         factory = Mock()

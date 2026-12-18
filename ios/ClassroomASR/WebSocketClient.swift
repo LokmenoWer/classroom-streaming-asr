@@ -33,7 +33,7 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate {
         self.task = task
         task.resume()
         receiveNext()
-        try sendJSON(["type": "start", "sample_rate": 16_000, "channels": 1, "encoding": "pcm16"])
+        try sendJSON(["type": "start", "sample_rate": 16_000, "channels": 1, "encoding": "pcm16", "compact_text": true])
     }
 
     func sendJSON(_ object: [String: Any]) throws {
