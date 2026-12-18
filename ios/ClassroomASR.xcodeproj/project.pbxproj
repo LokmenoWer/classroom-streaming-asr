@@ -12,11 +12,13 @@
 		200000000000000000000003 /* TranscriptionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000003 /* TranscriptionController.swift */; };
 		200000000000000000000004 /* AudioCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000004 /* AudioCapture.swift */; };
 		200000000000000000000005 /* WebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000005 /* WebSocketClient.swift */; };
+		200000000000000000000021 /* StreamSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000021 /* StreamSession.swift */; };
 		200000000000000000000006 /* TranscriptTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000006 /* TranscriptTextView.swift */; };
 		200000000000000000000007 /* TranscriptBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000007 /* TranscriptBuffer.swift */; };
 		200000000000000000000008 /* ServerSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000008 /* ServerSettings.swift */; };
 		200000000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000009 /* Assets.xcassets */; };
 		200000000000000000000010 /* TranscriptBufferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000011 /* TranscriptBufferTests.swift */; };
+		200000000000000000000022 /* StreamSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000023 /* StreamSessionTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,12 +37,14 @@
 		100000000000000000000003 /* TranscriptionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionController.swift; sourceTree = "<group>"; };
 		100000000000000000000004 /* AudioCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCapture.swift; sourceTree = "<group>"; };
 		100000000000000000000005 /* WebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketClient.swift; sourceTree = "<group>"; };
+		100000000000000000000021 /* StreamSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamSession.swift; sourceTree = "<group>"; };
 		100000000000000000000006 /* TranscriptTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptTextView.swift; sourceTree = "<group>"; };
 		100000000000000000000007 /* TranscriptBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptBuffer.swift; sourceTree = "<group>"; };
 		100000000000000000000008 /* ServerSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerSettings.swift; sourceTree = "<group>"; };
 		100000000000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		100000000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		100000000000000000000011 /* TranscriptBufferTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptBufferTests.swift; sourceTree = "<group>"; };
+		100000000000000000000023 /* StreamSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamSessionTests.swift; sourceTree = "<group>"; };
 		100000000000000000000012 /* ClassroomASR.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClassroomASR.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		100000000000000000000013 /* ClassroomASRTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ClassroomASRTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -80,6 +84,7 @@
 				100000000000000000000003 /* TranscriptionController.swift */,
 				100000000000000000000004 /* AudioCapture.swift */,
 				100000000000000000000005 /* WebSocketClient.swift */,
+				100000000000000000000021 /* StreamSession.swift */,
 				100000000000000000000006 /* TranscriptTextView.swift */,
 				100000000000000000000007 /* TranscriptBuffer.swift */,
 				100000000000000000000008 /* ServerSettings.swift */,
@@ -93,6 +98,7 @@
 			isa = PBXGroup;
 			children = (
 				100000000000000000000011 /* TranscriptBufferTests.swift */,
+				100000000000000000000023 /* StreamSessionTests.swift */,
 			);
 			path = ClassroomASRTests;
 			sourceTree = "<group>";
@@ -211,6 +217,7 @@
 				200000000000000000000003 /* TranscriptionController.swift in Sources */,
 				200000000000000000000004 /* AudioCapture.swift in Sources */,
 				200000000000000000000005 /* WebSocketClient.swift in Sources */,
+				200000000000000000000021 /* StreamSession.swift in Sources */,
 				200000000000000000000006 /* TranscriptTextView.swift in Sources */,
 				200000000000000000000007 /* TranscriptBuffer.swift in Sources */,
 				200000000000000000000008 /* ServerSettings.swift in Sources */,
@@ -222,6 +229,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				200000000000000000000010 /* TranscriptBufferTests.swift in Sources */,
+				200000000000000000000022 /* StreamSessionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

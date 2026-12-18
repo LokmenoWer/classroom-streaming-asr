@@ -1,6 +1,8 @@
 import AVFoundation
 import Combine
 import Foundation
+import UIKit
+import OSLog
 
 @MainActor
 final class TranscriptionController: ObservableObject {
@@ -20,12 +22,15 @@ final class TranscriptionController: ObservableObject {
 
     private var buffer = TranscriptBuffer()
     private let audio = AudioCapture()
-    private var socket: WebSocketClient?
+    private var stream: StreamSession?
+    private var monitor: Task<Void, Never>?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private let log = Logger(subsystem: "ClassroomASR", category: "Session")
+    @Published private(set) var reconnecting = false
     private var generation = 0
     private var startedAt: TimeInterval?
     private var accumulated: TimeInterval = 0
     private var startingNewSession = false
-    private var connectionTimeout: Task<Void, Never>?
 
     var stableText: String { buffer.stableText }
     var liveText: String { buffer.liveText }
@@ -65,7 +70,7 @@ final class TranscriptionController: ObservableObject {
         }
     }
 
-    func tick() {
+    private func tick() {
         guard let startedAt else { return }
         elapsed = Int(accumulated + ProcessInfo.processInfo.systemUptime - startedAt)
     }
@@ -118,135 +123,144 @@ final class TranscriptionController: ObservableObject {
     }
 
     private func beginConnection() {
-        generation += 1
-        socket?.cancel()
-        audio.stop()
+        guard var components = URLComponents(string: serverURL) else {
+            fail("服务器地址错误")
+            return
+        }
+        var query = (components.queryItems ?? []).filter { $0.name != "token" }
+        query.append(URLQueryItem(name: "token", value: accessToken))
+        components.queryItems = query
+        guard let url = components.url else { fail("服务器地址错误"); return }
+
         status = "正在连接服务器…"
-        let attempt = generation
-        connectionTimeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-            guard let self, self.generation == attempt, self.canCancel else { return }
-            self.fail("连接超时，请检查服务器地址和网络")
+        audio.onPCM = { [weak self] data in self?.stream?.append(data) }
+        audio.onError = { [weak self] reason in
+            self?.log.warning("Audio interrupted: \(reason, privacy: .public)")
+            self?.pause(reason: reason)
         }
-        let currentGeneration = generation
-        let client = WebSocketClient { [weak self] event in
-            Task { @MainActor in
-                self?.handle(event, generation: currentGeneration)
+        stream = StreamSession(factory: { WebSocketClient(url: url, emit: $0) }) { [weak self] event in
+            self?.handle(event)
+        }
+        // This monitor belongs to the recording, not to a visible SwiftUI view.
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                self?.checkSession()
             }
         }
-        socket = client
-        do {
-            try client.connect(serverURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                               token: accessToken.trimmingCharacters(in: .whitespacesAndNewlines))
-        } catch {
-            fail("连接失败：\(error.localizedDescription)")
-        }
+        stream?.start()
     }
 
-    private func handle(_ event: WebSocketClient.Event, generation: Int) {
-        guard generation == self.generation else { return }
+    func checkSession() {
+        stream?.tick()
+        audio.checkInput()
+        tick()
+    }
+
+    private func handle(_ event: StreamSession.Event) {
         switch event {
-        case .message(let data):
-            handleMessage(data, generation: generation)
-        case .failure(let message):
-            if state != .idle && state != .error { fail("连接失败：\(message)") }
-        case .closed(let reason):
-            if state != .idle && state != .error { fail("连接已断开：\(reason)") }
-        }
-    }
-
-    private func handleMessage(_ data: [String: Any], generation: Int) {
-        guard let type = data["type"] as? String else { return }
-        switch type {
-        case "ready":
-            guard state == .connecting, let client = socket else { return }
-            do {
-                audio.onPCM = { [weak client] data in client?.sendPCM(data) }
-                audio.onError = { [weak self] message in
-                    Task { @MainActor in
-                        guard let self, generation == self.generation else { return }
-                        self.fail(message)
-                    }
-                }
-                try audio.start()
-                connectionTimeout?.cancel()
-                if startingNewSession {
-                    buffer.reset()
-                    transcript = ""
-                    accumulated = 0
-                    elapsed = 0
-                    startingNewSession = false
-                }
-                startedAt = ProcessInfo.processInfo.systemUptime
-                state = .recording
-                status = "正在转录"
-            } catch {
-                fail("麦克风启动失败：\(error.localizedDescription)")
+        case .ready:
+            if state == .recording {
+                reconnecting = false
+                status = "已重连，录音分段保存"
+                return
             }
-        case "text":
-            if data["stage"] as? String == "corrected" {
-                buffer.appendCorrection(data["text"] as? String ?? "")
+            do { try audio.start() }
+            catch {
+                let reason = "麦克风启动失败：" + error.localizedDescription
+                if startingNewSession { fail(reason) }
+                else {
+                    state = .recording
+                    pause(reason: reason)
+                }
+                return
             }
-            buffer.updateLive(pending: data["pending_text"] as? String ?? "",
-                              draft: data["draft_text"] as? String ?? "")
+            if startingNewSession {
+                buffer.reset()
+                transcript = ""
+                accumulated = 0
+                elapsed = 0
+                startingNewSession = false
+            }
+            startedAt = ProcessInfo.processInfo.systemUptime
+            state = .recording
+            status = "正在转录"
+        case .text(let message):
+            if message.stage == "corrected" { buffer.appendCorrection(message.text ?? "") }
+            buffer.updateLive(pending: message.pending_text ?? "", draft: message.draft_text ?? "")
             transcript = buffer.text
-
-        case "paused":
-            buffer.finishLive()
-            transcript = buffer.text
+        case .disconnected(let reason):
+            log.warning("Stream lost: \(reason, privacy: .private)")
+            // A new server session cannot correct the previous live tail.
+            buffer.replaceWithEditedText(buffer.text)
+            reconnecting = true
+            status = "仍在录音，正在重连（最多暂存 2 分钟）"
+        case .paused(let reason, let confirmed):
             audio.stop()
+            stopClock()
+            if confirmed { buffer.finishLive() }
+            else { buffer.replaceWithEditedText(buffer.text) }
+            transcript = buffer.text
+            reconnecting = false
             state = .paused
-            status = "已暂停"
-        case "done":
+            status = reason
+            endFinishingTask()
+        case .done:
             buffer.finishLive()
             transcript = buffer.text
             state = .idle
             status = "已保存到服务器"
             cleanup()
-        case "error":
-            fail(data["message"] as? String ?? "识别服务错误")
-        default:
-            break
+        case .failed(let message):
+            fail(message)
         }
     }
 
-    private func pause() {
-        guard state == .recording, let client = socket else { return }
+    private func pause(reason: String = "已暂停") {
+        guard state == .recording else { return }
         stopClock()
         state = .stopping
         status = "正在暂停并识别最后一段…"
+        beginFinishingTask()
         audio.stop()
-        do {
-            try client.sendJSON(["type": "pause"])
-        } catch {
-            fail("暂停失败：\(error.localizedDescription)")
-        }
+        stream?.pause(reason: reason)
+    }
+
+    func finishLocally() {
+        guard state == .paused else { return }
+        cleanup()
+        state = .idle
+        status = "已结束，当前文稿可分享，未确认服务器保存"
     }
 
     private func resume() {
-        guard state == .paused, let client = socket else { return }
-        buffer.replaceWithEditedText(transcript)
-        transcript = buffer.text
+        guard state == .paused else { return }
         state = .connecting
         status = "正在继续转录…"
-        do {
-            try client.sendJSON(["type": "resume", "text": buffer.stableText])
-        } catch {
-            fail("继续转录失败：\(error.localizedDescription)")
-        }
+        stream?.resume(text: transcript)
     }
 
     func save() {
-        guard state == .paused, let client = socket else { return }
-        buffer.replaceWithEditedText(transcript)
-        transcript = buffer.text
+        guard state == .paused else { return }
         state = .saving
         status = "正在保存修改后的文字…"
-        do {
-            try client.sendJSON(["type": "save", "text": buffer.stableText])
-        } catch {
-            fail("保存失败：\(error.localizedDescription)")
+        beginFinishingTask()
+        stream?.save(text: transcript)
+    }
+
+    // Once the microphone stops, iOS may suspend us. Ask only for the finite
+    // time needed to flush pending audio and receive paused/done.
+    private func beginFinishingTask() {
+        endFinishingTask()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Finish transcription") { [weak self] in
+            self?.endFinishingTask()
         }
+    }
+
+    private func endFinishingTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     private func fail(_ message: String) {
@@ -257,12 +271,13 @@ final class TranscriptionController: ObservableObject {
 
     private func cleanup() {
         generation += 1
+        monitor?.cancel()
+        monitor = nil
         audio.stop()
-        audio.onPCM = nil
-        audio.onError = nil
-        socket?.close()
-        socket = nil
-        connectionTimeout?.cancel()
+        stream?.close()
+        stream = nil
+        reconnecting = false
+        endFinishingTask()
         stopClock()
     }
 }

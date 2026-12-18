@@ -1,13 +1,12 @@
-import Combine
 import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var controller: TranscriptionController
     @Environment(\.verticalSizeClass) private var height
     @State private var snapshot: Snapshot?
+    @State private var confirmLocalFinish = false
     @State private var confirmStart = false
     @State private var showError = false
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let accent = Color(red: 0.04, green: 0.44, blue: 0.39)
 
     private struct Snapshot: Identifiable {
@@ -33,6 +32,10 @@ struct ContentView: View {
             HStack(spacing: 14) {
                 Text("课堂转录").font(.title2.bold())
                 Spacer()
+                if controller.state == .paused {
+                    Button("仅本机结束") { confirmLocalFinish = true }
+                        .font(.subheadline)
+                }
                 if !controller.transcript.isEmpty {
                     ShareLink(item: controller.transcript) {
                         Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
@@ -54,7 +57,7 @@ struct ContentView: View {
                             .lineLimit(2).multilineTextAlignment(.leading)
                     }.foregroundStyle(.red)
                 } else {
-                    Circle().fill(controller.state == .recording ? Color.red : Color.secondary)
+                    Circle().fill(controller.reconnecting ? Color.orange : controller.state == .recording ? Color.red : Color.secondary)
                         .frame(width: 8, height: 8)
                     Text(controller.status).lineLimit(2)
                 }
@@ -94,7 +97,6 @@ struct ContentView: View {
         }
         .tint(accent)
         .onAppear(perform: controller.showSettingsIfNeeded)
-        .onReceive(timer) { _ in controller.tick() }
         .sheet(item: $snapshot) { item in
             TranscriptEditor(original: item.text, recording: item.recording, commit: controller.commitEdit)
         }
@@ -102,6 +104,10 @@ struct ContentView: View {
         .alert("转录中断", isPresented: $showError) {
             Button("关闭", role: .cancel) {}
         } message: { Text(controller.status) }
+        .confirmationDialog("未发送的录音将被丢弃，文稿仅保留在当前页面。需要保留时请先分享副本。",
+                            isPresented: $confirmLocalFinish, titleVisibility: .visible) {
+            Button("放弃补发并结束", role: .destructive, action: controller.finishLocally)
+        }
         .confirmationDialog("新转录开始后会替换当前文稿。需要保留时，请先分享副本。",
                             isPresented: $confirmStart, titleVisibility: .visible) {
             Button("开始新转录", role: .destructive, action: controller.primaryAction)
@@ -120,7 +126,8 @@ struct ContentView: View {
                 Text("准备好上课了吗？").font(.headline)
                 Text("点击下方按钮，语音会实时转为文字。")
             case .recording:
-                Text("正在聆听…").font(.headline)
+                Text(controller.reconnecting ? "网络中断，正在暂存录音" : "正在聆听…").font(.headline)
+                Text("锁屏或切换应用后会继续录音，点击暂停即可停止。")
             case .error:
                 if controller.permissionDenied {
                     Button("打开系统设置") {
