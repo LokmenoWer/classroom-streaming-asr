@@ -7,8 +7,8 @@
   "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
   "qwen_model": "server/models/Qwen3-ASR-1.7B",
   "context": "中文大学课堂，准确转写老师原话，注意数字、日期和学科术语。",
-  "min_segment_seconds": 3.0,
-  "max_segment_seconds": 12.0,
-  "silence_seconds": 0.48,
+  "min_segment_seconds": 10.0,
+  "max_segment_seconds": 20.0,
+  "silence_seconds": 0.65,
   "silence_threshold": 0.006
 }

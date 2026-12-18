@@ -4,6 +4,7 @@ import logging
 import os
 import secrets
 import struct
+import sys
 import threading
 import wave
 from dataclasses import dataclass, field
@@ -12,15 +13,24 @@ from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 import websockets
 from websockets.asyncio.server import serve
 
+if __package__:
+    from .audio import AudioBuffer, DRAFT_WINDOWS, SAMPLE_RATE, SEGMENT_DEFAULTS, pcm_float
+    from .mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
+    from .transcript_format import format_transcript, segment_delta
+else:
+    from audio import AudioBuffer, DRAFT_WINDOWS, SAMPLE_RATE, SEGMENT_DEFAULTS, pcm_float
+    from mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
+    from transcript_format import format_transcript, segment_delta
+
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
+if RECORDINGS.is_dir() and not os.access(RECORDINGS, os.W_OK):
+    RECORDINGS = ROOT / "recordings-local"
 CONFIG_PATH = ROOT.parent / "config.json"
-SAMPLE_RATE = 16000
-CHUNK_SIZE = [0, 8, 4]
+DEFAULT_THREADS = 1 if select_qwen_backend({}) == "mlx" else 4
 os.environ.setdefault("MODELSCOPE_CACHE", str(ROOT / "models"))
 
 logging.basicConfig(
@@ -34,20 +44,8 @@ log = logging.getLogger("classroom-asr")
 def load_config():
     if CONFIG_PATH.exists():
         return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    config = {
-        "host": "0.0.0.0",
-        "port": 14514,
-        "serverUrl": "ws://127.0.0.1:14514/ws",
-        "token": secrets.token_urlsafe(24),
-        "streaming_device": "cpu",
-        "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
-        "qwen_model": str(ROOT / "models" / "Qwen3-ASR-1.7B"),
-        "context": "中文大学课堂，准确记录老师原话，注意数字、日期和学科术语。",
-        "min_segment_seconds": 3.0,
-        "max_segment_seconds": 12.0,
-        "silence_seconds": 0.48,
-        "silence_threshold": 0.006,
-    }
+    config = json.loads((ROOT.parent / "config.example.json").read_text(encoding="utf-8"))
+    config.update(serverUrl="ws://127.0.0.1:14514/ws", token=secrets.token_urlsafe(24))
     CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     return config
 
@@ -79,11 +77,11 @@ class Session:
     final_text: str = ""
     pending_text: str = ""
     draft_text: str = ""
-    segment_audio: bytearray = field(default_factory=bytearray)
-    correction_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    audio: AudioBuffer = field(default_factory=AudioBuffer)
+    correction_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=4))
+    compact_text: bool = False
     correction_task: asyncio.Task | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    silence_samples: int = 0
     samples: int = 0
     started: bool = False
     paused: bool = False
@@ -94,15 +92,24 @@ class Session:
         return self.final_text + self.pending_text + self.draft_text
 
 
+def local_draft_model(name):
+    path = Path(name)
+    if not path.is_dir():
+        path = Path(os.environ["MODELSCOPE_CACHE"]) / "models" / name
+    if all((path / file).is_file() for file in ("configuration.json", "config.yaml", "model.pt")):
+        return str(path.resolve())
+
+
 class StreamingRecognizer:
-    def __init__(self, model_name: str, device: str):
+    def __init__(self, model_name: str, device: str, threads: int = DEFAULT_THREADS):
         from funasr import AutoModel
 
         self.device = device
         self.lock = threading.Lock()
-        log.info("正在加载 480ms 快速草稿模型，device=%s", device)
+        log.info("正在加载快速草稿模型，device=%s，threads=%d", device, threads)
         self.model = AutoModel(
-            model=model_name,
+            ncpu=threads,
+            model=local_draft_model(model_name) or model_name,
             device=device,
             disable_update=True,
             disable_pbar=True,
@@ -110,13 +117,13 @@ class StreamingRecognizer:
         log.info("快速草稿模型加载完成")
 
     def recognize(self, session: Session, pcm: bytes, is_final: bool = False) -> str:
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        audio = pcm_float(pcm)
         with self.lock:
             result = self.model.generate(
                 input=audio,
                 cache=session.cache,
                 is_final=is_final,
-                chunk_size=CHUNK_SIZE,
+                chunk_size=session.audio.chunk_size,
                 encoder_chunk_look_back=4,
                 decoder_chunk_look_back=1,
             )
@@ -126,28 +133,34 @@ class StreamingRecognizer:
 
 
 class QwenCorrector:
-    def __init__(self, model_path: str, context: str):
+    backend = "pytorch"
+
+    def __init__(self, model_path: str, context: str, device: str | None = None):
         import torch
         from qwen_asr import Qwen3ASRModel
 
         self.context = context
         self.lock = threading.Lock()
-        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        if not device and sys.platform == "darwin" and torch.backends.mps.is_available():
+            self.device = "mps"
         dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
+        if self.device == "mps":
+            dtype = torch.float16
         log.info("正在加载 Qwen3-ASR 高精度校正模型，device=%s", self.device)
         self.model = Qwen3ASRModel.from_pretrained(
             model_path,
             dtype=dtype,
             device_map=self.device,
             max_inference_batch_size=1,
-            max_new_tokens=128,
+            max_new_tokens=256,
             local_files_only=True,
             low_cpu_mem_usage=True,
         )
         log.info("Qwen3-ASR 高精度校正模型加载完成")
 
     def correct(self, session: Session, pcm: bytes) -> str:
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        audio = pcm_float(pcm)
         if audio.size < SAMPLE_RATE // 4:
             return ""
         context = self.context
@@ -156,68 +169,90 @@ class QwenCorrector:
         with self.lock:
             result = self.model.transcribe(
                 audio=(audio, SAMPLE_RATE),
-                language="Chinese",
+                language=None,
                 context=context,
             )
         return result[0].text.strip()
 
 
+def create_corrector(config):
+    context = config.get("context", "中文课堂，准确记录老师原话。")
+    if select_qwen_backend(config) == "mlx":
+        model = config.get("mlx_model", MLX_MODEL)
+        path = ROOT.parent / model
+        if model.startswith((".", "server/")) or path.exists():
+            model = str(path.resolve())
+        return MLXQwenCorrector(model, context, int8=config.get("mlx_int8", True))
+    path = ROOT.parent / config.get("qwen_model", "server/models/Qwen3-ASR-1.7B")
+    return QwenCorrector(str(path.resolve()), context, config.get("qwen_device"))
+
+
 class AsrServer:
     def __init__(self, config):
         self.config = config
-        qwen_model = Path(config.get("qwen_model", "server/models/Qwen3-ASR-1.7B"))
-        if not qwen_model.is_absolute():
-            qwen_model = (ROOT.parent / qwen_model).resolve()
-        self.corrector = QwenCorrector(
-            str(qwen_model),
-            config.get("context", "中文课堂，准确记录老师原话。"),
-        )
+        self.corrector = create_corrector(config)
         self.recognizer = StreamingRecognizer(
-            config["model"], config.get("streaming_device", "cpu"))
+            config["model"], config.get("streaming_device", "cpu"),
+            config.get("draft_threads", DEFAULT_THREADS))
+        self.clients = 0
+        self.reload_lock = asyncio.Lock()
+
+    async def reload_tuning(self):
+        # Never change shared models or cut parameters during a capture.
+        if self.clients or not CONFIG_PATH.is_file():
+            return
+        try:
+            current = load_config()
+            tuning = {k: current.get(k, v) for k, v in SEGMENT_DEFAULTS.items()}
+            ms = current.get("draft_ms", 300)
+            threads = current.get("draft_threads", DEFAULT_THREADS)
+            if ms not in DRAFT_WINDOWS or not isinstance(threads, int) or not 1 <= threads <= 64:
+                raise ValueError("无效的草稿参数")
+            if threads != self.config.get("draft_threads", DEFAULT_THREADS):
+                self.recognizer = await asyncio.to_thread(
+                    StreamingRecognizer, self.config["model"], self.recognizer.device, threads)
+            self.config.update(tuning, draft_ms=ms, draft_threads=threads)
+        except Exception:
+            log.exception("读取调优配置失败，保留原配置")
 
     async def send_snapshot(self, websocket, session: Session, text: str = "",
                             final: bool = False, stage: str = "draft", send: bool = True):
-        if not send:
-            session.transcript = session.combined_text()
+        if not send or not session.send_messages:
             return
         async with session.send_lock:
-            session.transcript = session.combined_text()
-            await websocket.send(json.dumps({
+            payload = {
                 "type": "text",
                 "text": text,
-                "transcript": session.transcript,
                 "pending_text": session.pending_text,
                 "draft_text": session.draft_text,
                 "final": final,
                 "stage": stage,
-            }, ensure_ascii=False))
+            }
+            if not session.compact_text:
+                payload["transcript"] = session.combined_text()
+            try:
+                await websocket.send(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            except websockets.ConnectionClosed:
+                # Keep draining the bounded queue so disconnects can finish saving.
+                session.send_messages = False
 
-    def should_correct(self, session: Session, pcm: bytes) -> bool:
-        session.segment_audio.extend(pcm)
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
-        if rms < self.config.get("silence_threshold", 0.008):
-            session.silence_samples += audio.size
-        else:
-            session.silence_samples = 0
-        segment_seconds = len(session.segment_audio) / 2 / SAMPLE_RATE
-        silence_seconds = session.silence_samples / SAMPLE_RATE
-        silence_cut = (
-            segment_seconds >= self.config.get("min_segment_seconds", 3.0)
-            and silence_seconds >= self.config.get("silence_seconds", 0.48)
-        )
-        return silence_cut or segment_seconds >= self.config.get("max_segment_seconds", 12.0)
+    async def process_audio(self, websocket, session, pcm, final=False, send=True):
+        for block, segment in session.audio.feed(pcm, final):
+            text = await asyncio.to_thread(
+                self.recognizer.recognize, session, block, segment is not None)
+            if text:
+                text = segment_delta(session.draft_text, text)
+                session.draft_text += text
+                await self.send_snapshot(websocket, session, text, send=send)
+            if segment is not None:
+                session.cache.clear()
+                await self.queue_correction(session, segment)
 
-    def queue_correction(self, session: Session):
-        if not session.segment_audio:
-            return
-        pcm = bytes(session.segment_audio)
-        session.segment_audio.clear()
-        session.silence_samples = 0
+    async def queue_correction(self, session: Session, pcm: bytes):
         draft = session.draft_text
         session.pending_text += draft
         session.draft_text = ""
-        session.correction_queue.put_nowait((pcm, draft))
+        await session.correction_queue.put((pcm, draft))
 
     async def correction_worker(self, websocket, session: Session):
         while True:
@@ -225,12 +260,16 @@ class AsrServer:
             try:
                 send = session.send_messages
                 try:
-                    corrected = await asyncio.to_thread(self.corrector.correct, session, pcm)
+                    if isinstance(self.corrector, MLXQwenCorrector):
+                        corrected = await self.corrector.correct_async(pcm)
+                    else:
+                        corrected = await asyncio.to_thread(self.corrector.correct, session, pcm)
                 except Exception:
                     log.exception("Qwen 校正失败，本段保留快速草稿")
                     corrected = ""
-                if not corrected:
+                if not corrected or not any(c.isalnum() for c in corrected):
                     corrected = draft
+                corrected = segment_delta(session.final_text, format_transcript(corrected))
                 session.final_text += corrected
                 session.pending_text = session.pending_text[len(draft):]
                 await self.send_snapshot(
@@ -244,15 +283,7 @@ class AsrServer:
             return
         try:
             if session.started and session.samples:
-                final_text = await asyncio.to_thread(
-                    self.recognizer.recognize,
-                    session,
-                    np.zeros(SAMPLE_RATE // 2, dtype="<i2").tobytes(),
-                    True,
-                )
-                session.draft_text += final_text
-                await self.send_snapshot(websocket, session, final_text, False, "draft", send)
-                self.queue_correction(session)
+                await self.process_audio(websocket, session, b"", final=True, send=send)
                 if session.correction_task:
                     await session.correction_queue.join()
         finally:
@@ -290,8 +321,6 @@ class AsrServer:
         session.draft_text = ""
         session.transcript = edited_text
         session.cache = {}
-        session.segment_audio.clear()
-        session.silence_samples = 0
         session.wav = AppendWave(session.text_path.with_suffix(".wav"))
         session.paused = False
         session.send_messages = True
@@ -340,7 +369,11 @@ class AsrServer:
             await websocket.close(code=4401, reason="访问令牌错误")
             return
 
-        session = Session()
+        async with self.reload_lock:
+            await self.reload_tuning()
+            session = Session(audio=AudioBuffer(self.config))
+            self.clients += 1
+
         remote = websocket.remote_address
         log.info("客户端已连接：%s", remote)
         try:
@@ -350,12 +383,7 @@ class AsrServer:
                         continue
                     session.wav.writeframesraw(message)
                     session.samples += len(message) // 2
-                    text = await asyncio.to_thread(self.recognizer.recognize, session, message)
-                    session.draft_text += text
-                    if text:
-                        await self.send_snapshot(websocket, session, text)
-                    if self.should_correct(session, message):
-                        self.queue_correction(session)
+                    await self.process_audio(websocket, session, message)
                     continue
 
                 data = json.loads(message)
@@ -371,6 +399,7 @@ class AsrServer:
                     session.wav.setnchannels(1)
                     session.wav.setsampwidth(2)
                     session.wav.setframerate(SAMPLE_RATE)
+                    session.compact_text = data.get("compact_text") is True
                     session.started = True
                     session.correction_task = asyncio.create_task(
                         self.correction_worker(websocket, session))
@@ -380,9 +409,9 @@ class AsrServer:
                     await self.pause(websocket, session)
                 elif action == "resume":
                     await self.resume(websocket, session, data.get("text", session.transcript))
-                elif action == "save":
-                    await self.save(websocket, session, data.get("text", session.transcript))
-                elif action == "stop":
+                elif action == "save" and "text" in data:
+                    await self.save(websocket, session, data["text"])
+                elif action in ("stop", "save"):
                     await self.finish(websocket, session)
         except websockets.ConnectionClosed:
             pass
@@ -393,18 +422,24 @@ class AsrServer:
             except websockets.ConnectionClosed:
                 pass
         finally:
-            await self.finish(websocket, session, send_done=False)
+            try:
+                await self.finish(websocket, session, send_done=False)
+            finally:
+                self.clients -= 1
             log.info("客户端已断开：%s", remote)
 
     async def run(self):
-        RECORDINGS.mkdir(exist_ok=True)
+        RECORDINGS.mkdir(exist_ok=True, mode=0o700)
 
         async def health(connection, request):
             if request.path == "/health":
                 body = json.dumps({
                     "status": "ok",
-                    "draft": "Paraformer 480ms CPU",
+                    "draft": f"Paraformer {self.config.get('draft_ms', 300)}ms {self.recognizer.device}",
+                    "draft_threads": self.config.get("draft_threads", DEFAULT_THREADS),
+                    "clients": self.clients,
                     "corrector": "Qwen3-ASR-1.7B " + self.corrector.device,
+                    "corrector_backend": self.corrector.backend,
                 }, ensure_ascii=False)
                 return connection.respond(HTTPStatus.OK, body + "\n")
             return None
@@ -415,6 +450,7 @@ class AsrServer:
             self.config["port"],
             process_request=health,
             max_size=1024 * 1024,
+            max_queue=8,
             ping_interval=20,
             ping_timeout=30,
         ):
