@@ -16,19 +16,37 @@ class TranscriptFormatTests(unittest.TestCase):
                          "2026年12月18日，准确率98.5%。")
         self.assertEqual(format_transcript("负零点零五，第两千零七页"), "-0.05，第2007页")
 
+    def test_only_explicit_classroom_references(self):
+        self.assertEqual(format_transcript("翻到第四十二页，讲一元二次方程。这一次看第六章。"),
+                         "翻到第42页，讲一元二次方程。这一次看第6章。")
+        self.assertEqual(format_transcript("十月十日签订的双十协定，另见一九四六年六月。"),
+                         "10月10日签订的双十协定，另见1946年6月。")
+
+    def test_spoken_precision(self):
+        self.assertEqual(format_transcript("版本号三点一零，误差百分之零点零零零零零一。"),
+                         "版本号3.10，误差0.000001%。")
+        self.assertEqual(format_transcript("负零点零五零"), "-0.050")
+
     def test_english(self):
         self.assertEqual(format_transcript("Page forty-two. Three point one four percent."),
                          "Page 42. 3.14%.")
         self.assertEqual(format_transcript("Chapter five, page one hundred and twenty three."),
                          "Chapter 5, page 123.")
+        self.assertEqual(format_transcript("翻到Page one thousand two hundred，读第七题。"),
+                         "翻到Page 1200，读第7题。")
+        self.assertEqual(format_transcript("One example on page two is 15 per cent."),
+                         "One example on page 2 is 15%.")
 
     def test_identifiers_keep_leading_zeros(self):
         self.assertEqual(format_transcript("The code is zero, one, two, three."), "The code is 0123.")
         self.assertEqual(format_transcript("Zero one two three."), "0123.")
         self.assertEqual(format_transcript("学号零零一二三"), "学号00123")
+        self.assertEqual(format_transcript("编号是〇〇七"), "编号是007")
 
     def test_preserves_ordinary_language_and_existing_numbers(self):
         for source in ("一个人一直在一起，一点一滴。", "下午三点十分，十分重要。", "三分之一",
+                       "第一点一定要记住。", "九一八事变、赵一曼", "两组一分开就计时。",
+                       "三三两两地讨论。", "第三百五页", "三五年后", "八到十倍",
                        "one of the best, someone, Python 3.14, 98.5%", "2026年12月18日", "一分为二"):
             with self.subTest(source=source):
                 self.assertEqual(format_transcript(source), source)

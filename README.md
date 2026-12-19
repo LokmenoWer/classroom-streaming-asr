@@ -3,7 +3,7 @@
 中文课堂实时语音转录系统。Android 或 iOS App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
 - **Paraformer Streaming**：默认每 300ms 音频更新一次草稿，出字时间还取决于语音和推理耗时。
-- **Qwen3-ASR-1.7B**：在电脑上自动识别语种，校正草稿并补充标点。常见中英文口述数字会转为阿拉伯数字，如“第四十二页”转为“第42页”。
+- **Qwen3-ASR-1.7B**：在电脑上自动识别语种，校正草稿并补充标点。服务端只在日期、页码、编号等明确场景转换口述数字。例如“第四十二页讲一元二次方程”会写成“第42页讲一元二次方程”。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
 - **阅读友好**：Android 在交互结束 5 秒后自动跟随。iOS 回看前文后可点“回到最新”。
@@ -67,6 +67,13 @@ cd classroom-streaming-asr
 ```
 
 ## 2. 创建 Python 环境并安装依赖
+
+**Intel Mac** 请先安装 Xcode 命令行工具（`xcode-select --install`）和 [Rust](https://rust-lang.org/tools/install/)。`text2num` 在这类设备上需要从源码编译。
+
+已有 `.venv` 的用户升级后需补装 `cn2an` 和 `text2num`。在项目根目录运行对应命令即可。
+
+- macOS 用 `.venv/bin/python -m pip install -r server/requirements-macos.txt`
+- Windows 用 `.venv/Scripts/python -m pip install -r server/requirements.txt`
 
 **macOS 14+** 安装 Python 3.11 或 3.12 后执行 `bash scripts/setup_macos.sh`，也可直接双击 `启动服务.command` 自动安装。安装脚本会在缺少配置时生成带随机令牌的 `config.json`。按第 4 节编辑已有文件即可。
 

@@ -1,102 +1,81 @@
-"""Format spoken numbers only on ASR output, never on user-edited text."""
+"""Format explicit numbers in new ASR segments, leaving user edits untouched."""
 import re
 
-_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
-_CN_DIGIT = r"[零〇一二两三四五六七八九0-9]"
-_CN_NUMBER = re.compile(
-    rf"(?P<percent>百分之)?(?P<sign>负)?(?P<whole>(?:{_CN_DIGIT}|[十百千])+)"
-    rf"(?:点(?P<fraction>{_CN_DIGIT}+))?"
-)
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+from cn2an import cn2an
+from text_to_num import Token, find_numbers, text2num
+
+_DIGIT = r"[零〇一二三四五六七八九]"
+_INTEGER = r"[零〇一二两三四五六七八九十百千万亿]+"
+_DECIMAL = rf"{_INTEGER}点{_DIGIT}+"
+_MONTH = rf"{_INTEGER}月"
+_DAY = rf"{_INTEGER}[日号]"
+
+# Match complete expressions so ordinary words and names stay intact.
+_CHINESE = re.compile(rf"""
+    (?P<year>(?<!{_DIGIT}){_DIGIT}{{4}}年) (?:{_MONTH}(?:{_DAY})?)*
+  | {_MONTH}{_DAY}
+  | (?P<code>学号|编号|代码) 是? {_DIGIT}+
+  | 第{_INTEGER}[页章节题]
+  | (?:百分之负?|负) {_INTEGER}(?:点{_DIGIT}+)?
+  | (?:版本是|版本号|等于|答案是|圆周率是) {_DECIMAL}
+  | ^{_DECIMAL}(?=[。！？ ]*$)
+""", re.VERBOSE)
 
 
-def _chinese(match):
-    raw = match[0]
-    whole = match["whole"].translate(_DIGITS)
-    fraction = match["fraction"]
-    before, after = match.string[:match.start()], match.string[match.end():]
-    if not match["percent"] and not match["sign"]:
-        # Avoid treating clock times, idioms and ordinary words as decimals or counts.
-        if before.endswith("点") and after.startswith(("分", "刻")):
-            return raw
-        if after.startswith(("分之", "分为")) or (raw == "十" and after.startswith("分") and not after.startswith("分钟")):
-            return raw
-        if fraction and (after.startswith(("分", "刻", "滴", "十")) or before.endswith(("上午", "下午", "晚上"))):
-            return raw
-        if not fraction and not (
-            before.endswith(("第", "编号", "学号", "等于", "答案是", "代码是"))
-            or after.startswith(tuple("年月日号页章节题分秒元次米克岁倍度万亿班"))
-            or len(whole) >= 3 and whole.isdigit()
-            or match.string.strip("，。！？ ") == raw
-        ):
-            return raw
-    if not whole.isdigit():
-        total, digit, previous = 0, None, 10000
-        for char in whole:
-            if char.isdigit():
-                if digit:
-                    return raw
-                digit = int(char)
-            else:
-                unit = _CN_UNITS[char]
-                if unit >= previous or digit == 0 or (digit is None and (total or unit != 10)):
-                    return raw
-                total += (digit or 1) * unit
-                previous, digit = unit, None
-        if digit and previous > 10 and "0" not in whole:
-            return raw  # 三百五 is ambiguous.
-        whole = str(total + (digit or 0))
-    return ("-" if match["sign"] else "") + whole + (
-        "." + fraction.translate(_DIGITS) if fraction else ""
-    ) + ("%" if match["percent"] else "")
+def _chinese(match: re.Match) -> str:
+    field = match[0]
+    if match["year"] or match["code"]:
+        field = re.sub(rf"{_DIGIT}+", lambda m: cn2an(m[0], "direct"), field, count=1)
+
+    # Keep fractional digits as text, including trailing zeros.
+    whole, _, fraction = field.removeprefix("百分之").partition("点")
+    try:
+        result = re.sub(_INTEGER, lambda m: str(cn2an(m[0].replace("两", "二"))), whole)
+    except ValueError:
+        return match[0]  # Ambiguous spoken number, e.g. 三百五.
+    if fraction:
+        result += "." + cn2an(fraction, "direct")
+    return result.replace("负", "-") + ("%" if field.startswith("百分之") else "")
 
 
-_SMALL = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
-_VALUES = {word: i for i, word in enumerate(_SMALL)}
-_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
-_VALUES.update({word: i * 10 for i, word in enumerate(_TENS, 2)})
-_D = "(?:" + "|".join(_SMALL[:10]) + ")"
-_PAIR = rf"(?:(?:{'|'.join(_TENS)})(?:[ -]{_D})?|{'|'.join(_SMALL)})"
-_EN = re.compile(
-    rf"(?<![a-z0-9_])(?P<whole>(?:{_D} hundred(?: (?:and )?{_PAIR})?|{_PAIR}|[0-9]+))"
-    rf"(?: point (?P<fraction>{_D}(?: {_D})*))?(?P<percent> per ?cent)?(?![a-z0-9_])", re.I
-)
+_LABELS = {"page", "chapter", "question", "section", "version", "number", "equals"}
+_PERCENT = r" +per ?cent\b"
+_WORD_DIGIT = r"(?:zero|one|two|three|four|five|six|seven|eight|nine)"
 _CODE = re.compile(
-    rf"(?P<label>\b(?:code|pin|number|password|id)(?: is)?[: ]+|^(?={_D}(?:,? +{_D}){{2,}}[.!?]?$))"
-    rf"(?P<digits>{_D}(?:,? +{_D})+)\b", re.I
+    rf"(\b(?:code|pin|id|number|password)(?: is)?[: ]+|^)"
+    rf"({_WORD_DIGIT}(?:,? +{_WORD_DIGIT})+)\b", re.I | re.ASCII,
 )
 
 
-def _english(match):
-    whole = match["whole"].lower()
-    if whole.isdigit():
-        value = whole
-    else:
-        words = whole.replace("-", " ").split()
-        numeric_context = re.search(
-            r"\b(page|chapter|question|version|number|section|equals) $",
-            match.string[:match.start()], re.I,
-        )
-        standalone = match.string.strip(" .!?").lower() == whole
-        if len(words) == 1 and not (match["fraction"] or match["percent"] or numeric_context or standalone):
-            return match[0]
-        number = 0
-        for word in words:
-            if word == "hundred":
-                number *= 100
-            elif word != "and":
-                number += _VALUES[word]
-        value = str(number)
-    if match["fraction"]:
-        value += "." + "".join(str(_VALUES[w]) for w in match["fraction"].lower().split())
-    return value + ("%" if match["percent"] else "")
+def _code(match: re.Match) -> str:
+    label, digits = match.groups()
+    words = digits.replace(",", "").split()
+    if not label and (len(words) < 3 or match.string.strip(" .!?") != digits):
+        return match[0]
+    return label + "".join(str(text2num(word, "en")) for word in words)
 
 
-def format_transcript(text):
-    text = _CN_NUMBER.sub(_chinese, text)
-    text = _CODE.sub(lambda m: m["label"] + "".join(
-        str(_VALUES[w]) for w in m["digits"].lower().replace(",", "").split()), text)
-    return _EN.sub(_english, text)
+class _Word(str, Token):
+    def text(self):
+        return str(self)
+
+
+def _english(text: str) -> str:
+    text = _CODE.sub(_code, text)
+    words = list(re.finditer(r"[a-zA-Z]+(?:-[a-zA-Z]+)*|\S", text))
+    numbers = find_numbers([_Word(w[0]) for w in words], "en", threshold=0)
+    # Work backwards to keep token offsets valid and preserve original spacing.
+    for number in reversed(numbers):
+        start, end = words[number.start].start(), words[number.end - 1].end()
+        label = words[number.start - 1][0].lower() if number.start else ""
+        if label in _LABELS or "." in number.text or re.match(_PERCENT, text[end:], re.I | re.ASCII):
+            text = text[:start] + number.text + text[end:]
+    return re.sub(rf"(?<=\d){_PERCENT}", "%", text, flags=re.I | re.ASCII)
+
+
+def format_transcript(text: str) -> str:
+    text = _CHINESE.sub(_chinese, text)
+    return _english(text) if re.search(r"[a-zA-Z]", text) else text
 
 
 def segment_delta(previous, text):

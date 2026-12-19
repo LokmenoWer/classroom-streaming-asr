@@ -1,9 +1,11 @@
+cn2an==0.5.24
 funasr==1.4.29
 kaldi-native-fbank==1.23.3
 modelscope==1.40.3
 numpy==1.26.4
 pandas==2.3.3
 soundfile==0.14.0
+text2num==3.1.0
 torch==2.6.0
 websockets==13.1
 

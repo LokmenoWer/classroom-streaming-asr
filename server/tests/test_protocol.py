@@ -72,11 +72,13 @@ class ProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paused["transcript"], "校正")
             recording = paused["recording"]
 
-            await websocket.send(json.dumps({"type": "resume", "text": "人工修改"}))
+            self.app.corrector.correct.return_value = "第六章"
+            await websocket.send(json.dumps({"type": "resume", "text": "人工保留第五章，"}))
             self.assertEqual(await self.receive(websocket), {"type": "ready"})
             await websocket.send(pcm)
             corrected = await self.receive_until(websocket, "text", "corrected")
-            self.assertEqual(corrected["transcript"], "人工修改校正")
+            self.assertEqual(corrected["text"], "第6章")
+            self.assertEqual(corrected["transcript"], "人工保留第五章，第6章")
 
             await websocket.send(json.dumps({"type": "pause"}))
             await self.receive_until(websocket, "paused")
