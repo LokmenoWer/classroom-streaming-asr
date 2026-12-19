@@ -23,3 +23,5 @@ ios/build/
 ios/**/xcuserdata/
 server/recordings-local/
 /.asr-tuning-backup.json
+
+ios/.build/

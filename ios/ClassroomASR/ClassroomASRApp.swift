@@ -2,15 +2,13 @@ import SwiftUI
 
 @main
 struct ClassroomASRApp: App {
-    @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var controller = TranscriptionController()
+    @StateObject private var model = RecordingModel()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
-            ContentView(controller: controller)
-                .onChange(of: scenePhase) { phase in
-                    if phase == .active { controller.checkSession() }
-                }
+            ContentView(model: model)
+                .onChange(of: phase) { model.setVisible($0 != .background) }
         }
     }
 }

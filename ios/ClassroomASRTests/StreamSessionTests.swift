@@ -1,8 +1,7 @@
 import XCTest
 @testable import ClassroomASR
 
-@MainActor
-private final class FakeSocket: StreamSocket {
+final class FakeSocket: StreamSocket {
     let emit: (SocketEvent) -> Void
     var actions = [String]()
     var frames = [Data]()
@@ -20,7 +19,6 @@ private final class FakeSocket: StreamSocket {
     func receive(_ type: String) { emit(.received(ServerMessage(type: type))) }
 }
 
-@MainActor
 private final class Fixture {
     var time: TimeInterval = 0
     var sockets = [FakeSocket]()
@@ -44,7 +42,7 @@ private final class Fixture {
 }
 
 final class StreamSessionTests: XCTestCase {
-    @MainActor func testReconnectPreservesOrderAndIgnoresStaleCompletions() async {
+    func testReconnectPreservesOrderAndIgnoresStaleCompletions() {
         let f = Fixture()
         let old = f.current
         f.stream.append(Data([1]))
@@ -65,7 +63,7 @@ final class StreamSessionTests: XCTestCase {
         XCTAssertEqual(f.stream.queuedBytes, 0)
     }
 
-    @MainActor func testPauseWaitsForLastFrameAndResumeReusesSocket() async {
+    func testPauseWaitsForLastFrameAndResumeReusesSocket() {
         let f = Fixture()
         f.stream.append(Data([1]))
         f.stream.pause()
@@ -77,7 +75,7 @@ final class StreamSessionTests: XCTestCase {
         XCTAssertEqual(f.current.actions, ["start", "pause", "resume"])
     }
 
-    @MainActor func testOfflineSaveFlushesBeforeSendingCompleteText() async {
+    func testOfflineSaveFlushesBeforeSendingCompleteText() {
         let f = Fixture()
         f.current.emit(.failed("offline"))
         f.stream.append(Data([1, 2]))
@@ -95,7 +93,7 @@ final class StreamSessionTests: XCTestCase {
         guard case .done = f.events.last else { return XCTFail() }
     }
 
-    @MainActor func testHalfOpenSocketAndHandshakeTimeoutBackOff() async {
+    func testHalfOpenSocketAndHandshakeTimeoutBackOff() {
         let f = Fixture()
         f.advance(10)
         XCTAssertEqual(f.current.actions.last, "ping")
@@ -112,18 +110,24 @@ final class StreamSessionTests: XCTestCase {
         XCTAssertEqual(f.sockets.count, 3)
     }
 
-    @MainActor func testFullQueuePausesWithoutDiscardingBacklog() async {
+    func testLongOutageSpillsToDiskAndDrainsInOrderWithoutPausing() {
         let f = Fixture()
         f.current.emit(.failed("offline"))
-        f.stream.append(Data(count: StreamSession.capacity))
-        f.stream.append(Data(count: 2))
-        XCTAssertEqual(f.stream.queuedBytes, StreamSession.capacity)
-        guard case .paused(_, false) = f.events.last else { return XCTFail() }
-        f.advance(30)
-        XCTAssertEqual(f.sockets.count, 1)
+        for index in 0..<150 {
+            f.stream.append(Data(repeating: UInt8(index), count: 32_000))
+        }
+        XCTAssertEqual(f.stream.queuedBytes, 150 * 32_000)
+        f.advance(1)
+        f.current.receive("ready")
+        for index in 0..<150 {
+            XCTAssertEqual(f.current.frames.last, Data(repeating: UInt8(index), count: 32_000))
+            f.current.emit(.sent)
+        }
+        XCTAssertEqual(f.stream.queuedBytes, 0)
+        XCTAssertEqual(f.current.actions, ["start"])
     }
 
-    @MainActor func testPausedDisconnectNeverRestartsMicrophone() async {
+    func testPausedDisconnectNeverRestartsMicrophone() {
         let f = Fixture()
         f.stream.pause()
         f.current.receive("paused")

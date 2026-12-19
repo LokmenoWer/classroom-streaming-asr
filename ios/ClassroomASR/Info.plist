@@ -30,7 +30,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接局域网内的电脑，发送课堂录音并接收转录文字。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>采集课堂语音并发送到电脑 进行实时转录。</string>
+	<string>开始转录后使用麦克风，锁屏或切换应用时继续录音并发送到你配置的电脑。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
