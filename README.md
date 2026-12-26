@@ -59,7 +59,7 @@ Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责
 
 ## 1. 下载源码
 
-```bash
+```bat
 git clone https://github.com/SoulGateKey/classroom-streaming-asr.git
 cd classroom-streaming-asr
 ```
@@ -68,11 +68,11 @@ cd classroom-streaming-asr
 
 在项目根目录执行：
 
-```bash
+```bat
 python -m venv .venv
-.venv/Scripts/python -m pip install --upgrade pip
-.venv/Scripts/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.venv/Scripts/python -m pip install -r server/requirements.txt
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+.venv\Scripts\python.exe -m pip install -r server\requirements.txt
 ```
 
 如果需要使用其他 CUDA 版本，请根据 [PyTorch 官方说明](https://pytorch.org/get-started/locally/) 调整第一条 PyTorch 安装命令。
@@ -81,16 +81,16 @@ python -m venv .venv
 
 ### Qwen3-ASR-1.7B
 
-```bash
-.venv/Scripts/modelscope download --model Qwen/Qwen3-ASR-1.7B --local_dir server/models/Qwen3-ASR-1.7B
+```bat
+.venv\Scripts\modelscope.exe download --model Qwen/Qwen3-ASR-1.7B --local_dir server\models\Qwen3-ASR-1.7B
 ```
 
 ### Paraformer Streaming
 
 首次启动服务时自动下载，也可以手动下载：
 
-```bash
-.venv/Scripts/modelscope download --model iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online --local_dir server/models/paraformer-online
+```bat
+.venv\Scripts\modelscope.exe download --model iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online --local_dir server\models\paraformer-online
 ```
 
 手动下载后，需要把 `config.json` 中的 `model` 改为对应本地路径。
@@ -99,14 +99,8 @@ python -m venv .venv
 
 复制示例配置：
 
-```bash
-cp config.example.json config.json
-```
-
-Windows PowerShell 也可以使用：
-
-```powershell
-Copy-Item config.example.json config.json
+```bat
+copy config.example.json config.json
 ```
 
 编辑根目录的 `config.json`：
@@ -139,7 +133,7 @@ Copy-Item config.example.json config.json
 
 可以用下面的命令生成随机令牌：
 
-```bash
+```bat
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
@@ -155,8 +149,9 @@ Windows 双击：
 
 或者手动执行：
 
-```bash
-PYTHONUTF8=1 .venv/Scripts/python -u server/asr_server.py
+```bat
+set PYTHONUTF8=1
+.venv\Scripts\python.exe -u server\asr_server.py
 ```
 
 首次加载模型需要一些时间。看到服务监听提示后，检查：
@@ -179,8 +174,8 @@ http://127.0.0.1:14514/health
 
 复制 Android 本机配置：
 
-```bash
-cp android/local.properties.example android/local.properties
+```bat
+copy android\local.properties.example android\local.properties
 ```
 
 编辑 `android/local.properties`，设置你的 Android SDK 路径：
@@ -193,9 +188,9 @@ sdk.dir=C:\\Users\\你的用户名\\AppData\\Local\\Android\\Sdk
 
 编译：
 
-```bash
+```bat
 cd android
-./gradlew.bat assembleDebug
+gradlew.bat assembleDebug
 ```
 
 APK 输出位置：
@@ -208,8 +203,8 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 也可以自行构建不含私人配置的公开版本：
 
-```bash
-./gradlew.bat assembleRelease -PASR_CONFIG_FILE=../config.example.json
+```bat
+gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 ```
 
 公开 APK 会在首次启动时要求填写服务器设置。正式发布包可以从 GitHub Releases 下载，源码仓库不包含 APK 文件。
@@ -261,8 +256,8 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 确认安装的是 CUDA 版 PyTorch，并检查：
 
-```bash
-.venv/Scripts/python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```bat
+.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
 ### App 提示访问令牌错误
