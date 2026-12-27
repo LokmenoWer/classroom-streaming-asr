@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="transcript_subtitle">v%1$s · 协议 v2 · 任意位置可实时编辑</string>
+    <string name="sync_metrics">待上传 %1$02d:%2$02d · 转写落后 %3$ds%4$s</string>
+    <string name="pending_edit_suffix">" · 待同步修改 %1$d"</string>
+    <string name="server_url_label">服务器地址（以 /ws 结尾）</string>
+    <string name="confirm_composition">请先确认输入法中的文字，再保存</string>
+</resources>

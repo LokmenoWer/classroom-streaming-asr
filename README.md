@@ -4,14 +4,15 @@
 
 - **Paraformer Streaming**：默认每 300ms 音频更新一次草稿，出字时间还取决于语音和推理耗时。
 - **Qwen3-ASR-1.7B**：在电脑上自动识别语种，校正草稿并补充标点。服务端只在日期、页码、编号等明确场景转换口述数字。例如“第四十二页讲一元二次方程”会写成“第42页讲一元二次方程”。
-- **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
+- Apple Silicon 可选用 [SenseVoiceSmall](#sensevoicesmall) 核对漏字。它独立读取同一段原声，定位可能被跳过的字词。
+- **边转录边编辑**：可以修改草稿和已校正的文字。服务端按版本、音频范围和上下文合并修改，遇到无法定位的冲突时会提示核对。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
 - **阅读友好**：Android 在交互结束 5 秒后自动跟随。iOS 回看前文后可点“回到最新”。
 - **本地留存**：每次会话保存 16kHz 单声道 PCM16 WAV 和 UTF-8 TXT。
 
 ## 直接安装 APK
 
-可以从 [GitHub Releases](https://github.com/SoulGateKey/classroom-streaming-asr/releases/latest) 下载公开发布的 APK。
+可以从 [GitHub Releases](https://github.com/LokmenoWer/classroom-streaming-asr/releases/latest) 下载本分支的 APK。Android 版使用独立的包名和签名，可与上游应用并存。首次使用请在新应用内填写连接信息，原应用的数据会保留在原应用内。
 
 发布包使用占位配置，不包含任何私人服务器地址或令牌。首次打开会弹出服务器设置，也可以在主界面右上角点击齿轮，随时修改：
 
@@ -27,14 +28,15 @@
     │ 16kHz / 单声道 / PCM16 / WebSocket
     ▼
 电脑 WebSocket 服务
-    ├─ Paraformer Streaming → 快速草稿
-    ├─ Qwen3-ASR-1.7B     → 分段校正
-    └─ recordings/        → WAV + 人工修改后的 TXT
+    ├─ Paraformer Streaming → 实时草稿
+    ├─ Qwen3-ASR-1.7B      → 分段校正与切点复听
+    ├─ SenseVoiceSmall     → 逐帧核对（可选）
+    └─ recordings/         → WAV + 人工修改后的 TXT
 ```
 
-Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责纠正识别错误。本项目使用 Qwen 重新识别整段语音来提高准确率。
+实时草稿直接发给手机。每次切段后，Qwen 从原始音频重新识别。启用逐帧核对时，另一个工作线程同时记录每个候选字的声音位置。两份结果可相互核对，整个过程无需另装强制对齐模型。
 
-iOS 在 `start` 中声明 `compact_text: true` 后，实时消息只传校正增量和待定稿文字，暂停和结束时仍返回全文。旧客户端继续接收全文。
+当前源码中的 Android 和 iOS 客户端使用 V2 协议，按采样位置确认音频，按文稿版本同步增量。断线后使用同一个 `lecture_id` 恢复，重复上传的音频会被去重。服务端仍支持旧版 V1 客户端。V1 每次重连会创建新录音。
 
 ## 环境要求
 
@@ -62,7 +64,7 @@ iOS 在 `start` 中声明 `compact_text: true` 后，实时消息只传校正增
 ## 1. 下载源码
 
 ```bash
-git clone https://github.com/SoulGateKey/classroom-streaming-asr.git
+git clone https://github.com/LokmenoWer/classroom-streaming-asr.git
 cd classroom-streaming-asr
 ```
 
@@ -70,14 +72,15 @@ cd classroom-streaming-asr
 
 **Intel Mac** 请先安装 Xcode 命令行工具（`xcode-select --install`）和 [Rust](https://rust-lang.org/tools/install/)。`text2num` 在这类设备上需要从源码编译。
 
-已有 `.venv` 的用户升级后需补装 `cn2an` 和 `text2num`。在项目根目录运行对应命令即可。
+已有 `.venv` 的用户升级后，在项目根目录运行对应命令，确保数字转换和评测依赖齐全。
 
 - macOS 用 `.venv/bin/python -m pip install -r server/requirements-macos.txt`
 - Windows 用 `.venv/Scripts/python -m pip install -r server/requirements.txt`
 
 **macOS 14+** 安装 Python 3.11 或 3.12 后执行 `bash scripts/setup_macos.sh`，也可直接双击 `启动服务.command` 自动安装。安装脚本会在缺少配置时生成带随机令牌的 `config.json`。按第 4 节编辑已有文件即可。
 
-- Apple Silicon 默认用 MLX，首次启动下载 `mlx-community/Qwen3-ASR-1.7B-bf16`，可跳到第 4 节。可选的 `mlx_model` 支持本地目录。默认将解码器线性层量化为 8 位，限制缓存为 256 MiB，设置 `mlx_int8` 为 `false` 可关闭两项优化。
+- Apple Silicon 默认用 MLX，首次启动下载 `mlx-community/Qwen3-ASR-1.7B-bf16`。需要逐帧核对漏字时，先安装[可选的 SenseVoiceSmall 模型](#sensevoicesmall)，否则可跳到第 4 节。可选的 `mlx_model` 支持本地目录。默认将解码器线性层量化为 8 位，限制缓存为 256 MiB，设置 `mlx_int8` 为 `false` 可关闭两项优化。
+- Apple Silicon 上用 CPU 生成 Paraformer 草稿时，服务会批量计算短卷积，并按矩阵乘法读取的顺序存放编码器的线性层权重。启动日志显示两项优化各启用多少层。加载时会做数值自检，形状不兼容或输出不一致的层保留原实现。单帧输入仍按原布局计算。无需另装依赖或更改配置。
 - Intel Mac 使用 PyTorch，请按第 3 节下载模型，将命令中的 `.venv/Scripts/` 换成 `.venv/bin/`。
 
 **Windows** 在项目根目录执行以下命令。
@@ -108,6 +111,23 @@ python -m venv .venv
 ```
 
 手动下载后，需要把 `config.json` 中的 `model` 改为对应本地路径。
+
+### SenseVoiceSmall
+
+Apple Silicon 上的 V2 服务可用这个模型独立核对普通话的字和时间位置。安装需要约 0.94 GB 磁盘空间。首次安装在项目根目录执行第一条命令，第二条命令可随时离线校验。
+
+```bash
+.venv/bin/python scripts/prepare_acoustic_model.py
+.venv/bin/python scripts/prepare_acoustic_model.py --check
+```
+
+已有相同版本的模型时，可在安装命令末尾加 `--source /本地模型目录`，从本机复制。工具逐一校验六个文件的 SHA-256，全部通过后才把目录放到模型缓存下。已有目录校验失败时会保留原文件。默认位置为 `server/models/SenseVoiceSmall`，原缓存只读时使用 `server/models-local/SenseVoiceSmall`。自定义了 `MODELSCOPE_CACHE` 的用户应在安装和启动服务时使用相同的环境变量。
+
+从旧版升级时，先运行 `bash scripts/setup_macos.sh` 更新依赖。安装后重启电脑端服务。看到“已启用本地逐帧核对”表示模型加载成功。服务不会自动下载这个模型，也不会执行模型目录里的 Python 代码。模型缺失或校验失败时，草稿和 Qwen 校正仍可使用。
+
+启动时会在逐帧线程上比较 MLX 与 CPU 的计算结果。只有版本和精度检查都通过才启用 GPU 加速。运行中加速失败时，逐帧线程用 CPU 重算当前段，后续也继续用 CPU。如果这个线程忙于上一段，下一段直接按原有流程校正，绝不会套用上一段的候选词。可以在 `config.json` 中把 `acoustic_coverage` 设为 `false`，重启服务后关闭逐帧核对。
+
+SenseVoiceSmall 由阿里巴巴 FunAudioLLM / FunASR 团队提供。参见[原始模型](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)和[模型许可与说明](https://huggingface.co/FunAudioLLM/SenseVoiceSmall/blob/26eee0565f24dce3224a5f37285ce634de652ef2/MODEL_LICENSE.md)。
 
 ## 4. 创建全局配置
 
@@ -146,12 +166,39 @@ Copy-Item config.example.json config.json
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
 | `qwen_model` | Qwen 本地模型目录，支持相对项目根目录的路径 |
 | `context` | 课堂领域和术语提示，可按课程修改 |
+| `mlx_speculative` | 在兼容的 MLX 后端启用草稿提议和复核，默认开启 |
+| `mlx_prefill` | 实时录音时提前计算已经收齐的音频，默认开启。需要默认的 MLX 模型、8 位解码器和 `mlx_speculative` |
+| `acoustic_coverage` | 已安装 SenseVoiceSmall 时启用逐帧核对，默认开启。依赖 `mlx_speculative` |
 | `min_segment_seconds` | 静音触发校正的最短分段 |
 | `max_segment_seconds` | 连续讲话时的最长校正分段 |
 | `silence_seconds` | 触发校正的静音时长 |
 | `silence_threshold` | 静音 RMS 阈值，教室噪声大时可适当调整 |
 
 可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx` 或 `pytorch`。使用 PyTorch 时可用 `qwen_device` 指定设备。
+
+### 草稿与校正的等待时间
+
+实时录音时，V2 先发草稿，再尝试使用空闲计算时间。按默认分段设置，当前段说到约 9 秒时可以先处理前 8 秒，到约 16.2 秒时可以再处理 8 秒。切段后，服务端核对音频、声学特征和提示词，只复用完全匹配的部分。提前计算只保留一份临时缓存，不提前出校正文字，也不改变切点。静音、音频积压、断线追赶或一致性检查失败时可跳过这项优化。它会增加切段前的计算量。
+
+MLX 校正第一次解码时不惩罚已经出现过的词，以免压低老师反复提到的人名和术语的概率。检测到长串循环时，模型会加强重复惩罚再识别一次。若第二次仍循环，则交由服务端保留草稿。录音、分段时间和草稿模型输入均保持原样。
+
+V2 在兼容的 MLX 后端默认启用 `mlx_speculative`。普通话片段首次校正时，服务端从匹配的草稿中提议最多 4 个词元，由 Qwen 一次核对。遇到分数很接近的词，会逐词重算当前这几个词元，减少批量计算舍入误差的影响。一旦不匹配，就丢弃未经确认的后续计算。直接补全词尾最多加一个汉字，要求草稿能唯一定位、保留原词开头、模型评分接近，并且后文与草稿相符。草稿原文不拼进提示词。
+
+遇到分数接近、可能漏字或错字的位置，服务端可以用两份轻微变速的音频副本核对备选词和后续词。补词中间的音节还需首尾读音吻合。Apple Silicon 的安装清单包含 `pypinyin`，旧环境缺少它时会跳过需要读音词典的检查。原始音频、时间轴和草稿不做变速处理。
+
+如果上一步没有改动，且重复音节恰好同分，或分数非常接近且草稿提示可能跳过一个字，服务端还会复用音频特征，最多复核一处。只对两个候选字用更高精度比较分数，备选字得分更高且下一个词元与预期相符时才改动。草稿里的“的、地、得”可以触发复核，具体选字仍交给识别模型。
+
+这些解码优化仅适用于支持的 MLX 版本。超过 30 秒、缺少草稿、核对异常或设置 `mlx_speculative` 为 `false` 时使用原生解码。
+
+### 怎样核对漏字
+
+对于超过 8 秒、最长 30 秒的普通话校正片段，逐帧模块把校正文字和间隔约 60 毫秒的声学结果对齐，检查两个已确认片段之间是否还有遗漏的发音。依据包括实时草稿、Qwen 同一位置的备选词，以及变速重读时是否仍在相同位置听到这些字。数字、否定和限定词有额外保护。
+
+有时模型的第一候选是空白，第二候选却是一个字。如果 Qwen 也提出这个字，服务端可截取短音频单独复听。复听时不提供草稿、候选字或课程提示词。再把疑似发音静音或剪去，如果仍然读出同样的字，说明模型可能只是在按上下文补词，放弃这次改动。所有操作都在音频副本上进行。
+
+句首和句尾的疑问语气、停顿处的短语和轻声语气词分别核对。部分短语还要求模型逐词预测出后面的标点和原文，删掉目标声音后能直接接上后文。对于同音的“的、地、得”，音频只能帮助确定位置，程序还会检查候选字和前后词性。旧环境缺少 `jieba` 词典时，依赖词性的判断会跳过。逐帧核对不会持续改写整节课，证据不足时保留已有文字。
+
+V2 定稿时会检查整段文字是否只剩原文的一小截。疑似截断时保留原文并安排复听。在切段附近，复听结果和两边的原文能连续对齐时，服务端会单独核对缺失的字，避免用有争议的整句替换原文。遇到草稿中的“呃、嗯、啊、哦、哎”，只有前后文字能唯一对齐且没有手改冲突等风险时才尝试恢复。仅靠草稿补“啊、哦”还要求原文此处有句号。上面的 MLX 开关不关闭这些保护。远处的回答、多人同时说话和强噪声仍可能导致漏字，重要内容请用原录音核对。
 
 可以用下面的命令生成随机令牌：
 
@@ -231,7 +278,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 也可以自行构建不含私人配置的公开版本：
 
 ```bash
-./gradlew.bat assembleRelease -PASR_CONFIG_FILE=../config.example.json
+./gradlew.bat assembleRelease -PASR_CONFIG_FILE=../config.example.json -PASR_FORK_APK=true
 ```
 
 公开 APK 会在首次启动时要求填写服务器设置。正式发布包可以从 GitHub Releases 下载，源码仓库不包含 APK 文件。
@@ -240,9 +287,17 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 用 Xcode 16+ 打开 `ios/ClassroomASR.xcodeproj`，选择签名团队和 iOS 16+ 设备，按需修改 Bundle ID 后运行。首次填写服务器地址和令牌，允许麦克风及本地网络访问。
 
-点“开始转录”后可锁屏或切换应用。点“编辑已校正文字”时录音继续，新增内容会保留。暂停后可编辑全文、继续或保存。通话中断后可手动继续。
+在前台点“开始转录”。麦克风启动后会立即采集音频，连接电脑期间的声音也会保留。出现“正在录音”或“正在转录”后，可返回主屏幕、切换应用或锁屏。计时按实际采集的音频帧计算。录音中可以编辑已校正的文字，后续校正会接在修改后的内容后面。暂停后可编辑全文、继续录音或保存并结束。
 
-断网时自动重连，最多在内存保留两分钟未发音频，达到上限后暂停。联网后可继续或保存并补发。重连会另存 WAV，最后保存的 TXT 包含全文。断线处可能少量遗漏或重复。退出进程或选“仅本机结束”会丢失未发音频，请先分享文稿。
+- **来电与音频设备切换**　普通切换应用不会发送暂停指令。系统独占麦克风时无法采集那段声音。中断结束且系统允许时会自动恢复。若仍显示麦克风被占用，可在通话结束后点“恢复录音”。手动暂停后只有点“继续转录”才会重新录音。
+- **断线与补发**　网络断开后录音继续。待发音频先放在内存，超过 8 秒后转到受系统文件保护的临时文件，约需 1.92 MB/分钟。重连后按顺序补发，不再因积压两分钟而暂停。若存储空间不足会暂停并提示。断线时可先暂停，联网后点继续或保存。保存前请等补发结束，直至显示“已保存到电脑”。
+- **保存范围**　暂停、继续和同一课次的重连会追加到同一个 WAV。电脑收到音频后，识别可能还在排队。保存回执的 `saved` 表示文件已写入，`complete` 表示没有检测到漏处理的音频、录音缺口、识别失败或编辑冲突等问题。手机暂存仅限本次会话，强制退出、系统终止进程或选择“仅本机结束”都可能丢失未发送的录音。
+
+### iOS 回归验证
+
+在 Mac 上执行 `swift test --package-path ios` 可运行录音状态、音频转换、网络补发和文稿测试。项目根目录的 `.venv` 安装好服务端依赖后，还会自动运行 Swift 与 Python 的本机 WebSocket 联调。该测试使用合成音频、固定的模型输出和临时目录，不读取私人配置。也可以在 Xcode 里选择 iPhone 模拟器后按 ⌘U。
+
+真机验证请脱离调试器运行。开始转录后说一段话，切换应用或锁屏至少一分钟，期间再说一段话。回到前台后检查计时和两段文字，暂停并保存，核对电脑上的 WAV 时长及 TXT。再试一次手动暂停后锁屏，确认计时保持不变。
 
 ## 7. 让手机连接电脑
 
@@ -274,12 +329,108 @@ android/app/build/outputs/apk/debug/app-debug.apk
 1. 首次打开时填写服务器地址和令牌；以后可点击右上角齿轮修改。
 2. 点击“开始使用麦克风转录”，允许麦克风和通知权限。
 3. 快速草稿会持续显示，Qwen 校正后自动替换对应片段。
-4. 已校正的前文可直接修改；实时尾部在校正后开放编辑。
+4. 草稿和前文均可编辑。保存时如有冲突提示，请核对相应文字。
 5. 点击“暂停”等待当前片段完成，可以编辑全文。
 6. 选择“继续转录”追加内容，或点击“保存”写入最终版本。
 7. 结果位于 `server/recordings/`（目录不可写时使用 `server/recordings-local/`）：
    - `.wav`：原始课堂录音，不包含暂停期间的空白。
    - `.txt`：包含人工修改的最终文字。
+   - `.state.json`：V2 的恢复进度、音频区间和最近 25 个文稿版本。文件包含历史文字，请与录音一起妥善保管。
+
+## 测试与性能复测
+
+以下命令从仓库根目录运行。服务端单元测试和合成场景使用固定模型输出，无需下载权重。Android 需要已配置的 SDK，iOS 需要 Mac。
+
+```bash
+.venv/bin/python -m unittest discover -s server/tests
+.venv/bin/python server/eval_harness.py --synthetic --json
+.venv/bin/python scripts/benchmark_document.py --segments 180 --repeat 7
+(cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug)
+sh android/benchmarks/run.sh
+swift test --package-path ios
+(cd ios && swiftc -O ClassroomASR/Core/*.swift TestSupport/Benchmark.swift -o /tmp/asr-benchmark && /tmp/asr-benchmark)
+```
+
+服务端基准默认使用重复的课堂例句，也可以加 `--transcript class.txt` 读取本地 UTF-8 文稿。它分别统计草稿更新、基于上一版本的单处手改、写入状态和 TXT 的中位耗时。可传入 `--server-dir /path/to/old/server` 比较另一份支持 V2 的代码。详见[本次实测结果与局限](BENCHMARKS.md)。
+
+### 用人工稿评估识别效果
+
+查看[两节整课的漏字和实时延迟](BENCHMARKS.md#两节整课的漏字和实时延迟)，了解实际录音上的字错率、漏字变化和实时等待时间。
+
+如果原件是手机语音备忘录，可以把 M4A 隔空投送到自己的 Mac，再在本地转换一次。下列命令只读取原件，不上传音频。macOS 使用系统自带的 Core Audio。其他平台需要能从命令行调用 `ffprobe` 和 `ffmpeg`。
+
+```bash
+.venv/bin/python scripts/prepare_recording.py "$HOME/Downloads/课堂录音.m4a" tools/check/test01.wav
+```
+
+转换工具混合声道，分块写入 16 kHz 单声道 PCM16 WAV。它核对原件的 SHA-256、解码时长和写入后读回的 PCM，拒绝覆盖已有文件。保留输出的 `pcm_sha256`，让两版共用这一份 WAV。不同解码器可能对录音尾部的静音作不同处理。单独的转码校验不能证明识别正确。
+
+准备 16 kHz PCM16 WAV 和同一段音频的独立人工参考稿（UTF-8，保留标点）。多声道文件读取第一声道。第一条命令评估已有转录，无需运行模型。第二条用本机模型重跑音频，截取片段时请提供对应片段的参考稿。
+
+```bash
+.venv/bin/python server/eval_harness.py --wav class.wav --ref reference.txt --hyp transcript.txt --json
+.venv/bin/python server/eval_harness.py --real-wav class.wav --start-sec 60 --duration-sec 30 --ref reference-60-90.txt --json
+```
+
+- `cer` 是字符编辑距离除以参考稿字符数，越低越好。评测忽略大小写、空白和一般标点，保留小数点、正负号、百分号及常见运算符。中文口述数字和阿拉伯数字会按各自写法计分。参考稿归一化后为空时，`cer` 返回 `null`，仍报告插入错误数。
+- `false_splits` 和 `missed_splits` 分别统计误断和漏断。整句漏转也会计入漏断。句界分数与字错率分开报告。
+- `--wav` 在字符或句界有差异时返回退出码 1，适合固定用例回归。`--real-wav` 的退出码反映识别流程是否完成。未提供 `--ref` 时，只报告运行和分段情况。
+
+### 在同一批录音上比较两版识别
+
+把未用于调参的录音切成独立 WAV，每段准备一份听写稿。以 `tools/check/test01.wav` 为例，参考稿命名为 `test01.ref1.txt`。两版分别运行下面前两条命令，各自的模型、配置和录音要一致。对每个片段重复这一步，最后执行汇总命令。
+
+```bash
+.venv/bin/python server/eval_harness.py --real-wav tools/check/test01.wav --json > tools/check/test01.before.json
+.venv/bin/python server/eval_harness.py --real-wav tools/check/test01.wav --json > tools/check/test01.after.json
+.venv/bin/python scripts/compare_asr.py tools/check --prefix test --before before --after after --reference ref1
+```
+
+汇总工具逐段统计替换、删除和插入，再用错误总数除以参考总字数。`cer_delta` 为新版减旧版，负数表示字错率下降。缺少任一配对文件或有效参考文字时，汇总会报错。两份报告都有音频校验值时，还会核对实际输入的 PCM 是否一致。请保留校正失败的片段，核查原始报告中的 `failed_count` 和 `stuck_pending_segments`。第二份独立听写稿可命名为 `test01.ref2.txt`，用 `--reference ref2` 单独计分。
+
+`same_text` 比较含标点的最终全文。两版报告都有相应数据时，`same_draft` 还会核对逐块草稿和结束标记，`replay_sec` 汇总两版从送入音频到保存定稿的耗时，排除模型加载。前端加噪可能让同一录音重复运行时出现草稿差异。比较性能时请同时检查字错率和最终全文。
+
+`total.clip_outcomes` 分别统计总错误和漏字改善、持平、变差的片段数。总错误减少时，仍可从这里看出是否有个别录音出现退步。
+
+`deletion_changes` 按同一参考字的位置追踪漏字。旧版漏掉的字会分为新版正确找回的 `recovered`、仍然漏掉的 `still_missing` 和变成替换错误的 `now_substituted`。新版新增的漏字分为原先正确的 `lost_correct` 和原先识别错的 `lost_substitution`。遇到重复字时，最短编辑路径可能不唯一，具体位置要结合原声判断。
+
+如果一份连续录音只有前半段参与调试，可以用 `--split-at N` 分开检查两段。先按相同规则处理听写稿，取前一段的计分字数作为 N。只选择一对录音报告。脚本保留整课的对齐结果，在 `clips[0].sections` 里分别给出前 N 字和其余部分的错误数、字错率及漏字变化。区间为从 0 开始的左闭右开范围。分界上的插入归入后一段，末尾插入归入最后一段。配合 `--deletion-bounds`，还可查看每段在所有最优对齐中都成立的变化。
+
+加上 `--deletion-bounds` 可计算所有最短编辑路径中最少和最多的漏字数。若新版上限仍低于旧版下限，换一种同样最优的对齐方式也不会改变漏字减少的结论。该选项会额外计算加权编辑距离，长录音的计分时间会增加。
+
+同一选项还会输出 `deletion_agreement`。脚本把参考稿和两份转写都倒过来重新对齐，统计正反两次都认定在同一位置补对的字和新增的漏字。例如“好学”改成“好好学”，两次都可能判定补回了一个“好”，却指向不同的位置。这个指标帮助定位需要回听的重复字，只比较两条路径。
+
+`invariant_changes` 会检查所有最短路径。只有旧版的每种对齐都漏掉某个位置，且新版的每种对齐都正确，才把它计入 `recovered`。`lost_correct` 统计反过来的情况。`ambiguous_before` 和 `ambiguous_after` 表示对齐方式会影响判定的参考字数。这些统计用于核对具体位置，字错率和总漏字数的计算方式不变。
+
+每段和合计的 `reference_transitions` 按旧版结果分行、新版结果分列，列出正确、删除和替换之间的全部变化。例如 `correct.substituted` 表示原来正确、后来识别错的字数。这个数字能看出总错误减少时是否也引入了新错字。各格之和等于参考字数，多插入的字另计入 `insertions`。
+
+可在汇总命令后加 `--ignore-fillers` 做一次补充比较。脚本会从参考稿和两版转写中同时去掉“呃嗯啊哦哎”，再重新对齐、计算分母和各项错误。默认仍然逐字计分。两组结果一起看，能分辨变化是否主要来自语气词。
+
+如果参考稿写“百分之七十六”，而转写显示“76%”，可再加 `--normalize-numbers`。脚本按服务端的数字显示规则统一处理参考稿和两版转写，再重新计分。日期、百分比等写法差异会减少，数值或正负号写错仍计错。此选项会改变参考字数，请在同一种计分方式下比较前后结果。
+
+### 按课堂原速测量等待时间
+
+从仓库根目录运行，输入单声道、16 kHz、PCM16 WAV。脚本启动临时 V2 服务，只连接本机，用相同配置和模型按录音原速每 100 毫秒发一个包。两次回放请依次执行。一节 45 分钟的课测两版约需 90 分钟。
+
+```bash
+.venv/bin/python scripts/benchmark_live_asr.py --wav tools/check/test01.wav --server-dir /path/to/old/server --include-text --include-drafts --include-first-pass --include-events > tools/check/test01.live-old.json
+.venv/bin/python scripts/benchmark_live_asr.py --wav tools/check/test01.wav --include-text --include-drafts --include-first-pass --include-events > tools/check/test01.live-new.json
+.venv/bin/python scripts/compare_asr.py tools/check --prefix test --before live-old --after live-new --reference ref1
+.venv/bin/python scripts/compare_asr.py tools/check --prefix test --before live-old --after live-new --reference ref1 --drafts
+.venv/bin/python scripts/compare_asr.py tools/check --prefix test --before live-old --after live-new --reference ref1 --budget-ms 1500
+.venv/bin/python scripts/compare_asr.py tools/check --prefix test --before live-old --after live-new --reference ref1 --first-pass
+```
+
+- `draft_ms` 从发出含该段末尾采样的音频包开始，计到收到变化的非空草稿。`correction_ms` 从同一口径的发包时间计到该段首次返回校正结果。延迟分布报告次数、均值、中位数、第 95 和 99 百分位及最大值，单位为毫秒。
+- `last_revision_ms` 统计保存在文稿中的非空语音段，从末尾采样发出到该段最后一次校正文字或调整切点。若首次校正后文字和切点一直没变，就取首次校正时延。`finalized_ms` 只统计明确进入定稿状态的段。保存时仍有待确认的文字，两项的计数可能不同。两者都排除合并后消失的段。
+- `first_draft_ms` 从开始播放计到首次非空草稿，包含开头的静音。`save_ms` 从请求保存计到收到最终回执。`send_lag_ms` 用于检查实际发包时间偏离计划的程度。这些计时排除模型加载、手机网络和界面绘制。`startup_ms` 单独记录初始化服务端和模型的时间。
+- 配对报告的 `clips[].live` 逐段列出两版的时延。多段音频各自的第 95 百分位不能直接平均成整批的第 95 百分位。
+- 可选的 `--include-events` 记录每次更新对应的音频结束采样点和时延。两版都开启且 PCM 校验值一致时，`clips[].live.paired` 只对齐结束采样点相同且唯一的更新。重复或未匹配的点单独计数。`median_delta_ms` 是每对更新的新版减旧版时延差的中位数，负值表示更快。
+- `same_visible_drafts` 和 `same_first_corrections` 通过哈希比较实际收到的草稿和首次校正。文字、对应音频的起止采样点和更新顺序都一致时才为真。每个阶段各有一个哈希值，不含等待时间或会话 ID。
+- 默认比较保存稿。加上 `--first-pass` 可以单独为用户看到的首次非空校正打分，防止后续复听掩盖初次识别的错误。两版都需要 `--include-first-pass`。首次结果按音频顺序拼接，遇到重叠区间或记录不全会停止这项评分。
+- `--drafts` 为每段切段前的最后一份流式草稿打分。若切段后、首次校正前收到整段草稿，等待时间另记为 `refresh_ms`。两者都需要 `--include-drafts` 才能保留文字。
+- `--budget-ms 1500` 比较每段切段后等待 1.5 秒的结果。按时收到首次校正就取首次校正，尚未收到就取当时最新的整段草稿或流式草稿。`on_time` 统计其中按时收到首次校正的段数。此项需要两次采集都加上 `--include-drafts --include-first-pass --include-events`，且两版切段一致。如果有流式草稿的时延超过所选等待时间，脚本会报错，以免使用当时尚未到达的文字。
+- 脚本会逐个核对补丁版本，并检查服务端确认和识别的采样数、保存的 WAV 内容、TXT 和客户端全文。临时目录会在退出时清理。只测延迟时可省略 `--include-text`、`--include-drafts` 和 `--include-first-pass`，默认报告不含课堂文字。带文字的报告请保存在受保护的本地目录中。
 
 ## 常见问题
 

@@ -1,220 +1,352 @@
 import SwiftUI
 
 struct ContentView: View {
-    @ObservedObject var controller: TranscriptionController
+    @ObservedObject var model: RecordingModel
     @Environment(\.verticalSizeClass) private var height
-    @State private var snapshot: Snapshot?
-    @State private var confirmLocalFinish = false
-    @State private var confirmStart = false
-    @State private var settingsPresented = ServerSettings().validationError != nil
-    @State private var showError = false
-    private let accent = Color(red: 0.04, green: 0.44, blue: 0.39)
-
-    private struct Snapshot: Identifiable {
-        let id = UUID()
-        let text: String
-        let recording: Bool
-    }
-
-    private var action: (String, String) {
-        switch controller.state {
-        case .idle: return ("开始转录", "mic.fill")
-        case .error: return ("重新连接", "arrow.clockwise")
-        case .recording: return ("暂停", "pause.fill")
-        case .paused: return ("继续转录", "play.fill")
-        case .connecting, .resuming: return ("连接中", "network")
-        case .stopping: return ("暂停中", "hourglass")
-        case .saving: return ("保存中", "hourglass")
-        }
-    }
+    @State private var settingsOpen = ServerSettings().validationError != nil
+    @State private var editor: EditSnapshot?
+    @State private var confirmNew = false
+    @State private var confirmDiscard = false
+    private var state: RecordingSnapshot { model.view }
+    private var compact: Bool { height == .compact }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Text("课堂转录").font(.title2.bold())
-                Spacer()
-                if controller.state == .paused {
-                    Button("仅本机结束") { confirmLocalFinish = true }
-                        .font(.subheadline)
-                }
-                if !controller.transcript.isEmpty {
-                    ShareLink(item: controller.transcript.text) {
-                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                    }.accessibilityLabel("分享文稿")
-                }
-                Button { settingsPresented = true } label: {
-                    Image(systemName: "gearshape").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("服务器设置")
-                .disabled(!controller.canStart)
+        NavigationStack {
+            VStack(spacing: compact ? 6 : 14) {
+                status
+                warnings
+                document
+                controls
             }
-            .padding(.leading, 20).padding(.trailing, 10)
-            .padding(.vertical, height == .compact ? 0 : 6)
-
-            HStack(spacing: 9) {
-                if controller.state == .error {
-                    Button { showError = true } label: {
-                        Label(controller.status, systemImage: "exclamationmark.circle.fill")
-                            .lineLimit(2).multilineTextAlignment(.leading)
-                    }.foregroundStyle(.red)
-                } else {
-                    Circle().fill(controller.reconnecting ? Color.orange : controller.state == .recording ? Color.red : Color.secondary)
-                        .frame(width: 8, height: 8)
-                    Text(controller.status).lineLimit(2)
+            .padding(.horizontal, compact ? 12 : 18)
+            .padding(.vertical, compact ? 4 : 12)
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("课堂转录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { settingsOpen = true } label: { Label("服务器设置", systemImage: "gearshape") }
+                        .disabled(!state.canConfigure || model.requesting)
                 }
-                Spacer(minLength: 4)
-                Text(String(format: "%02d:%02d", controller.elapsed / 60, controller.elapsed % 60))
-                    .font(.headline.monospacedDigit())
-                    .fixedSize()
-            }
-            .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 20).padding(.vertical, height == .compact ? 6 : 12)
-            .background(Color(uiColor: .secondarySystemBackground))
-
-            if controller.transcript.isEmpty {
-                emptyState
-            } else {
-                TranscriptTextView(transcript: controller.transcript)
-            }
-
-            if controller.canEdit || !controller.transcript.liveText.isEmpty {
-                HStack {
-                    if !controller.transcript.liveText.isEmpty {
-                        Text("灰色文字正在校正").font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if controller.canEdit {
-                        Button {
-                            snapshot = Snapshot(text: controller.transcript.stableText, recording: controller.state == .recording)
-                        } label: {
-                            Label(controller.state == .paused ? "编辑全文" : "编辑已校正文字", systemImage: "pencil")
-                                .font(.subheadline.bold()).frame(minHeight: 44)
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if !state.transcript.isEmpty {
+                        ShareLink(item: TranscriptShareItem(buffer: state.transcript),
+                                  preview: SharePreview("课堂文稿")) {
+                            Label("分享文稿", systemImage: "square.and.arrow.up")
                         }
                     }
-                }.padding(.horizontal, 20)
+                    if state.phase == .paused {
+                        Menu {
+                            if (state.connection == .offline || state.connection == .retrying) &&
+                                (state.pendingEditCount > 0 || state.queuedSeconds > 0) &&
+                                state.serverMismatchWarning == nil {
+                                Button("仅同步离线修改", action: model.syncNow)
+                            }
+                            Button("仅本机结束", role: .destructive) { confirmDiscard = true }
+                        } label: { Label("更多操作", systemImage: "ellipsis.circle") }
+                    }
+                }
             }
-            Divider()
-            controls.padding(.horizontal, 18).padding(.vertical, height == .compact ? 6 : 14)
         }
-        .tint(accent)
-        .sheet(item: $snapshot) { item in
-            TranscriptEditor(original: item.text, recording: item.recording, commit: controller.commitEdit)
+        .tint(.classroom)
+        .sheet(isPresented: $settingsOpen) {
+            ServerForm(hasRecording: state.hasUnfinishedLecture, onSaved: model.notifyServerSettingsChanged)
         }
-        .sheet(isPresented: $settingsPresented) { SettingsView() }
-        .alert("转录中断", isPresented: $showError) {
+        .sheet(item: $editor) { item in
+            EditorSheet(snapshot: item) { baseVersion, original, edited in
+                model.commitEdit(baseVersion: baseVersion, original: original, edited: edited)
+            }
+        }
+        .alert("无法开始转录", isPresented: Binding(get: { model.issue != nil }, set: { if !$0 { model.issue = nil } })) {
+            if model.denied {
+                Button("打开设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
             Button("关闭", role: .cancel) {}
-        } message: { Text(controller.status) }
-        .confirmationDialog("未发送的录音将被丢弃，文稿仅保留在当前页面。需要保留时请先分享副本。",
-                            isPresented: $confirmLocalFinish, titleVisibility: .visible) {
-            Button("放弃补发并结束", role: .destructive, action: controller.finishLocally)
+        } message: { Text(model.issue ?? "") }
+        .confirmationDialog("开始后会替换当前页面的文稿。需要副本时，请先分享文稿。",
+                            isPresented: $confirmNew, titleVisibility: .visible) {
+            Button("开始新转录", role: .destructive, action: model.record)
         }
-        .confirmationDialog("新转录开始后会替换当前文稿。需要保留时，请先分享副本。",
-                            isPresented: $confirmStart, titleVisibility: .visible) {
-            Button("开始新转录", role: .destructive, action: controller.primaryAction)
+        .confirmationDialog("未发送的录音将被丢弃，修改不会保存到电脑。文稿仍可在本页分享。",
+                            isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("放弃补发并结束", role: .destructive, action: model.finishLocally)
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            if height != .compact {
-                Image(systemName: controller.state == .error ? "wifi.exclamationmark" : "waveform")
-                    .font(.system(size: 38, weight: .medium)).foregroundStyle(accent)
-                    .frame(width: 84, height: 84).background(accent.opacity(0.10), in: Circle())
-            }
-            switch controller.state {
-            case .idle:
-                Text("准备好上课了吗？").font(.headline)
-                Text("点击下方按钮，语音会实时转为文字。")
-            case .recording:
-                Text(controller.reconnecting ? "网络中断，正在暂存录音" : "正在聆听…").font(.headline)
-                Text("锁屏或切换应用后会继续录音，点击暂停即可停止。")
-            case .error:
-                if controller.permissionDenied {
-                    Button("打开系统设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
+    private var status: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                if model.requesting || state.phase == .pausing || state.phase == .saving {
+                    ProgressView().controlSize(.small)
                 } else {
-                    Button("检查服务器设置") { settingsPresented = true }
+                    Circle().fill(indicator).frame(width: 9, height: 9).accessibilityHidden(true)
                 }
-            case .paused: Text("暂无文字，可编辑全文或继续转录")
-            default: ProgressView()
+                Text(model.requesting ? "正在检查麦克风权限" : state.status)
+                    .font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 2)
+                Text(time(state.elapsed))
+                    .font(.system(compact ? .headline : .title2, design: .rounded, weight: .semibold))
+                    .monospacedDigit().fixedSize().accessibilityLabel("已录音 \(state.elapsed) 秒")
+            }
+            HStack(spacing: 12) {
+                if state.hasUnfinishedLecture || state.pendingEditCount > 0 {
+                    syncBadge
+                }
+                if state.queuedSeconds > 0 {
+                    Label("待上传 \(time(state.queuedSeconds))", systemImage: "icloud.and.arrow.up")
+                }
+                if state.recognitionLag >= 2 {
+                    Label("识别落后 \(state.recognitionLag)秒", systemImage: "clock")
+                }
+                if state.hasAudioGap {
+                    Label("存在缺口", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+        }.padding(.horizontal, 4)
+    }
+
+    private var syncBadge: some View {
+        let icon: String
+        let color: Color
+        let label: String
+        switch state.syncState {
+        case .synced:
+            icon = "checkmark.circle"
+            color = .classroom
+            label = "已同步"
+        case .pendingSync:
+            icon = "arrow.triangle.2.circlepath.circle"
+            color = .orange
+            label = state.pendingEditCount > 0 ? "待同步(\(state.pendingEditCount))" : "待同步"
+        case .syncing:
+            icon = "arrow.triangle.2.circlepath"
+            color = .classroom
+            label = state.pendingEditCount > 0 ? "同步中(\(state.pendingEditCount))" : "同步中"
+        case .offline:
+            icon = "wifi.slash"
+            color = .secondary
+            label = "离线"
+        }
+        return Label(label, systemImage: icon).foregroundStyle(color)
+    }
+
+    @ViewBuilder
+    private var warnings: some View {
+        if let mismatch = state.serverMismatchWarning, !mismatch.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                Text(mismatch).font(.footnote).foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        }
+        if state.transcript.hasEditConflict && state.incompleteIssues.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("有 \(max(1, state.transcript.editConflictCount)) 处修改与服务器识别存在冲突，请核对文稿。")
+                    .font(.footnote).foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        }
+        if !state.incompleteIssues.isEmpty {
+            let isSaved = state.phase == .idle
+            let accent: Color = isSaved ? .orange : .red
+            let icon = isSaved ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill"
+            let title = isSaved
+                ? "已保存到电脑，但存在不完整项（文稿已保留，可分享）"
+                : "保存未完整，本地文稿与缓存已保留"
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: icon).foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.footnote.weight(.semibold))
+                    Text(state.incompleteIssues.joined(separator: "；")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(accent.opacity(isSaved ? 0.14 : 0.10), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private var indicator: Color {
+        if state.serverMismatchWarning != nil || !state.incompleteIssues.isEmpty ||
+            state.phase == .interrupted || state.phase == .recovering || state.connection == .retrying {
+            return .orange
+        }
+        if state.phase == .recording { return .red }
+        if state.phase == .paused { return .classroom }
+        return .secondary
+    }
+
+    private func time(_ seconds: Int) -> String {
+        let tail = String(format: "%02d:%02d", seconds / 60 % 60, seconds % 60)
+        return seconds >= 3600 ? String(format: "%d:", seconds / 3600) + tail : tail
+    }
+
+    private var document: some View {
+        VStack(spacing: 0) {
+            if !state.transcript.isEmpty || state.editable {
+                HStack {
+                    Text(state.transcript.hasDraftText ? "灰色部分待校正" : "课堂文稿")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    if state.editable && !state.transcript.isEmpty {
+                        Button {
+                            editor = EditSnapshot(
+                                baseDocVersion: state.transcript.docVersion,
+                                original: state.transcript.text,
+                                duringRecording: state.capturing
+                            )
+                        } label: {
+                            Label("编辑文稿", systemImage: "pencil")
+                                .font(.subheadline.weight(.medium)).frame(minHeight: compact ? 32 : 44)
+                        }
+                    }
+                }.padding(.horizontal, 18).frame(minHeight: compact ? 32 : 44)
+                Divider()
+            }
+            if state.transcript.isEmpty {
+                placeholder
+            } else {
+                TranscriptReader(value: state.transcript)
             }
         }
-        .font(.subheadline).foregroundStyle(.secondary)
-        .multilineTextAlignment(.center).padding(.horizontal)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: compact ? 5 : 12) {
+            if !compact {
+                Image(systemName: state.capturing ? "waveform" : "waveform.circle.fill")
+                    .font(.system(size: 60, weight: .light))
+                    .foregroundStyle(Color.classroom).padding(.bottom, 4).accessibilityHidden(true)
+            }
+            switch state.phase {
+            case .idle:
+                Text("准备好记录这堂课了").font(.headline)
+                Text("开始后可以锁屏或切换应用，\n语音会发送到你设置的电脑进行转录。")
+            case .recording:
+                Text(state.connection == .online ? "正在聆听…" : "正在暂存录音").font(.headline)
+                Text(state.connection == .online ? "识别出的文字会出现在这里。" : "连上电脑后会自动补发，暂存期间请勿退出进程。")
+            case .interrupted:
+                Text("录音暂时中断").font(.headline)
+                Text("通话或其他应用释放麦克风后，系统允许时会自动恢复。")
+            case .paused:
+                Text("暂无文字").font(.headline)
+                Text("可以继续录音，也可以保存或结束。")
+            case .recovering, .pausing, .saving:
+                Text(state.status).font(.headline)
+            }
+        }.multilineTextAlignment(.center).font(.subheadline).foregroundStyle(.secondary)
+            .padding(.horizontal, 16).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Button {
-                if controller.canStart && ServerSettings().validationError != nil {
-                    settingsPresented = true
-                } else if controller.canStart && !controller.transcript.isEmpty {
-                    confirmStart = true
-                } else {
-                    controller.primaryAction()
+            switch state.phase {
+            case .idle:
+                action(state.transcript.isEmpty ? "开始转录" : "开始新转录", icon: "mic.fill") {
+                    if ServerSettings().validationError != nil { settingsOpen = true }
+                    else if !state.transcript.isEmpty { confirmNew = true }
+                    else { model.record() }
                 }
-            } label: {
-                Label(action.0, systemImage: action.1)
-                    .frame(maxWidth: .infinity, minHeight: 32)
+            case .recording, .recovering:
+                action("暂停录音", icon: "pause.fill", perform: model.pause)
+            case .interrupted:
+                action("恢复录音", icon: "mic.fill", perform: model.retryMicrophone)
+                Button("暂停", action: model.pause).buttonStyle(.bordered)
+            case .paused:
+                if !state.incompleteIssues.isEmpty {
+                    action("重试保存", icon: "arrow.clockwise", perform: model.save)
+                        .disabled(state.serverMismatchWarning != nil)
+                    Button(action: model.forceSave) {
+                        Label("强制保存并结束", systemImage: "checkmark.shield").frame(maxWidth: .infinity, minHeight: 24)
+                    }.buttonStyle(.bordered)
+                        .disabled(state.serverMismatchWarning != nil)
+                } else {
+                    action("继续转录", icon: "play.fill", perform: model.record)
+                        .disabled(state.serverMismatchWarning != nil)
+                    Button(action: model.save) {
+                        Label("保存并结束", systemImage: "checkmark").frame(maxWidth: .infinity, minHeight: 24)
+                    }.buttonStyle(.bordered)
+                        .disabled(state.serverMismatchWarning != nil)
+                }
+            case .saving, .pausing:
+                action(state.phase == .saving ? "保存中" : "暂停中", icon: "hourglass") {}.disabled(true)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!(controller.canStart || controller.state == .recording || controller.state == .paused))
-            if controller.state == .connecting {
-                Button("取消", action: controller.cancelConnection).frame(minHeight: 44)
-            } else if controller.state == .paused {
-                Button(action: controller.save) {
-                    Label("保存并结束", systemImage: "checkmark").frame(minHeight: 32)
-                }.buttonStyle(.bordered)
-            }
-        }
-        .font(.headline).controlSize(.large)
+        }.controlSize(.large).font(.headline).disabled(model.requesting)
+    }
+
+    private func action(_ title: String, icon: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Label(title, systemImage: icon).frame(maxWidth: .infinity, minHeight: 24)
+        }.buttonStyle(.borderedProminent).foregroundStyle(.white)
     }
 }
 
-private struct SettingsView: View {
+extension Color {
+    static let classroom = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+        ? UIColor(red: 0.13, green: 0.57, blue: 0.51, alpha: 1)
+        : UIColor(red: 0.02, green: 0.42, blue: 0.39, alpha: 1)
+    })
+}
+
+private struct TranscriptShareItem: Transferable {
+    let buffer: TranscriptBuffer
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: { $0.buffer.text })
+    }
+}
+
+private struct ServerForm: View {
+    let hasRecording: Bool
+    let onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var settings = ServerSettings()
+    @State private var values = ServerSettings()
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("ws://192.168.1.100:14514/ws", text: $settings.serverURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("服务器地址（以 /ws 结尾）")
-                } footer: {
-                    Text("手机和电脑需在同一网络。公网部署建议使用 wss://。")
+                    TextField("ws://192.168.1.100:14514/ws", text: $values.serverURL)
+                        .keyboardType(.URL).accessibilityLabel("服务器地址")
+                } header: { Text("服务器地址") } footer: {
+                    Text("填写电脑的 WebSocket 地址，以 /ws 结尾。公网连接请使用加密的 wss://。")
                 }
                 Section("访问令牌") {
-                    SecureField("输入服务器令牌", text: $settings.accessToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    SecureField("与电脑端的 token 保持一致", text: $values.accessToken).accessibilityLabel("访问令牌")
                 }
-                if let error {
-                    Text(error).foregroundStyle(.red)
+                if hasRecording {
+                    Text("当前有未保存的文稿绑定在原地址；若改为新地址，需改回原地址才能继续同步，或选择「仅本机结束」。")
+                        .foregroundStyle(.orange)
                 }
+                if let error { Text(error).foregroundStyle(.red) }
             }
-            .navigationTitle("服务器设置")
-            .navigationBarTitleDisplayMode(.inline)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .navigationTitle("服务器设置").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        error = settings.validationError
+                        error = values.validationError
                         guard error == nil else { return }
-                        settings.save()
+                        values.save()
+                        onSaved()
                         dismiss()
                     }
                 }
             }
-        }
+        }.tint(.classroom)
     }
 }

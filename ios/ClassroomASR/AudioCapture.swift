@@ -1,149 +1,156 @@
 import AVFoundation
 import Foundation
+import OSLog
 
-@MainActor
-final class AudioCapture {
-    var onPCM: ((Data) -> Void)?
-    var onError: ((String) -> Void)?
-
+/// The recording queue owns the engine and observers. Only the tap's converter
+/// runs on the audio callback thread. No view, socket or timer owns a tap.
+final class AudioCapture: Microphone {
+    private let log = Logger(subsystem: "ClassroomASR", category: "Microphone")
+    private let queue: DispatchQueue
+    private let audio = AVAudioSession.sharedInstance()
     private var engine: AVAudioEngine?
+    private var encoder: PCM16Converter?
+    private var configurationObserver: NSObjectProtocol?
     private var observers: [NSObjectProtocol] = []
-    private var epoch = 0
-    private var lastFrame: TimeInterval = 0
-    private var awaitingRecovery = false
+    private var handler: ((MicrophoneEvent) -> Void)?
+    private var sessionID = 0
+    private var tapID = 0
 
-    func start() throws {
-        guard engine == nil else { return }
-        let engine = AVAudioEngine()
-        let session = AVAudioSession.sharedInstance()
+    init(queue: DispatchQueue) { self.queue = queue }
+
+    func start(_ receive: @escaping (MicrophoneEvent) -> Void) throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        handler = receive
+        sessionID += 1
+        observeSession()
         #if compiler(>=6.2)
-        let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+        let headset = AVAudioSession.CategoryOptions.allowBluetoothHFP
         #else
-        let bluetoothOption: AVAudioSession.CategoryOptions = .allowBluetooth
+        let headset = AVAudioSession.CategoryOptions.allowBluetooth
         #endif
-        // Let ordinary playback in another foreground app coexist with capture.
-        try session.setCategory(.playAndRecord, mode: .measurement,
-                                options: [bluetoothOption, .mixWithOthers, .defaultToSpeaker])
-        try session.setPreferredSampleRate(16_000)
-        try session.setPreferredIOBufferDuration(0.06)
-        try session.setActive(true)
+        try audio.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, headset, .defaultToSpeaker])
+        try rebuild()
+    }
 
-        let input = engine.inputNode
-        let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0,
-              let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                                               sampleRate: 16_000,
-                                               channels: 1,
-                                               interleaved: true),
-              let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            try? session.setActive(false)
-            throw NSError(domain: "ClassroomASR.Audio", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "麦克风音频格式不受支持"])
-        }
-        epoch += 1
-        let attempt = epoch
-        let encoder = PCMEncoder(converter: converter)
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            let result = encoder.encode(buffer)
-            DispatchQueue.main.async {
-                guard let self, self.epoch == attempt else { return }
-                switch result {
-                case .success(let data):
-                    guard !data.isEmpty else { return }
-                    self.awaitingRecovery = false
-                    self.lastFrame = ProcessInfo.processInfo.systemUptime
-                    self.onPCM?(data)
-                case .failure(let error):
-                    self.onError?("音频转换失败：" + error.localizedDescription)
-                }
+    func rebuild() throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        // Never relinquish the active background audio session just to
+        // replace the graph. iOS may deny a new activation in the background.
+        removeGraph()
+        try audio.setActive(true)
+        let graph = AVAudioEngine()
+        let input = graph.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard audio.isInputAvailable, format.channelCount > 0, format.sampleRate > 0,
+              let encoder = PCM16Converter(input: format) else { throw AudioError.noInput }
+
+        let id = tapID
+        let callback: AVAudioNodeTapBlock = { [weak self, queue] buffer, _ in
+            let event = encoder.convert(buffer)
+            queue.async { [weak self] in
+                guard let self, self.tapID == id else { return }
+                self.handler?(event)
             }
         }
-        self.engine = engine
-        engine.prepare()
+        // A nil tap format follows the native input rate, including HFP.
+        input.installTap(onBus: 0, bufferSize: 2048, format: nil, block: callback)
+        engine = graph
+        self.encoder = encoder
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: graph, queue: nil
+        ) { [weak self, queue] _ in
+            queue.async { [weak self] in
+                guard let self, self.tapID == id else { return }
+                self.handler?(.inputChanged)
+            }
+        }
+        graph.prepare()
         do {
-            try engine.start()
-        } catch {
-            stop()
+            try graph.start()
+            log.info("Input running at \(format.sampleRate, privacy: .public) Hz")
+        }
+        catch {
+            removeGraph()
             throw error
         }
-        lastFrame = ProcessInfo.processInfo.systemUptime
-        let center = NotificationCenter.default
-        observers = [
-            center.addObserver(forName: AVAudioSession.interruptionNotification,
-                               object: session, queue: .main) { [weak self] note in
-                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                      AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
-                Task { @MainActor in
-                    guard let self, self.epoch == attempt else { return }
-                    self.onError?("系统中断了录音，结束通话或其他音频后可继续")
-                }
-            },
-            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.epoch == attempt else { return }
-                    self.onError?("系统音频服务已重置，请点击继续")
-                }
-            }
-        ]
     }
 
-    // Route changes can invalidate the tap even if isRunning remains true.
-    func checkInput() {
-        guard engine != nil, ProcessInfo.processInfo.systemUptime - lastFrame > 4 else { return }
-        guard !awaitingRecovery else {
-            onError?("麦克风没有返回音频，请检查输入设备后继续")
-            return
-        }
-        stop()
-        awaitingRecovery = true
-        do { try start() }
-        catch { onError?("麦克风恢复失败：" + error.localizedDescription) }
-    }
-
-    func stop() {
-        awaitingRecovery = false
+    private func removeGraph() {
+        tapID += 1
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+        configurationObserver = nil
         guard let engine else { return }
-        epoch += 1
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        self.engine = nil
+        encoder = nil
+    }
+
+    func stop() -> Data {
+        dispatchPrecondition(condition: .onQueue(queue))
+        sessionID += 1
+        handler = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        self.engine = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        let lastEncoder = encoder
+        removeGraph()
+        try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+        return lastEncoder?.finish() ?? Data()
     }
-}
 
-// Owned exclusively by one input tap. The audio thread never reads UI state.
-private final class PCMEncoder {
-    enum EncodingError: LocalizedError {
-        case allocationFailed
-        var errorDescription: String? { "无法分配音频缓冲区" }
-    }
-    let converter: AVAudioConverter
-    init(converter: AVAudioConverter) { self.converter = converter }
-
-    func encode(_ input: AVAudioPCMBuffer) -> Result<Data, Error> {
-        let outputFormat = converter.outputFormat
-        let inputFormat = converter.inputFormat
-        let ratio = outputFormat.sampleRate / inputFormat.sampleRate
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 256
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            return .failure(EncodingError.allocationFailed)
-        }
-        var supplied = false
-        var conversionError: NSError?
-        converter.convert(to: output, error: &conversionError) { _, status in
-            if supplied {
-                status.pointee = .noDataNow
-                return nil
+    private func observe(_ name: Notification.Name, parse: @escaping (Notification) -> MicrophoneEvent?) {
+        let id = sessionID
+        let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) {
+            [weak self, queue] notification in
+            guard let event = parse(notification) else { return }
+            queue.async { [weak self] in
+                guard let self, self.sessionID == id else { return }
+                self.log.info("Audio session notification: \(name.rawValue, privacy: .public)")
+                self.handler?(event)
             }
-            supplied = true
-            status.pointee = .haveData
-            return input
         }
-        if let conversionError { return .failure(conversionError) }
-        guard output.frameLength > 0, let channel = output.int16ChannelData?[0] else { return .success(Data()) }
-        return .success(Data(bytes: channel, count: Int(output.frameLength) * MemoryLayout<Int16>.size))
+        observers.append(observer)
+    }
+
+    private func observeSession() {
+        observe(AVAudioSession.routeChangeNotification) { note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                  reason != .categoryChange else { return nil }
+            return .inputChanged
+        }
+        observe(AVAudioSession.mediaServicesWereResetNotification) { _ in .servicesReset }
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *) {
+            observe(AVAudioSession.didBecomeInactiveNotification) { note in
+                let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+                guard context?.source == .system else { return nil }
+                if context?.interruptionContext?.reason == .routeDisconnected { return .inputChanged }
+                return .interrupted
+            }
+            observe(AVAudioSession.resumptionRecommendationNotification) { note in
+                let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+                return .interruptionEnded(resume: context?.recommendation == .shouldResume)
+            }
+            return
+        }
+        #endif
+        observe(AVAudioSession.interruptionNotification) { note in
+            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return nil }
+            if type == .began {
+                if #available(iOS 17.0, *),
+                   let raw = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt,
+                   AVAudioSession.InterruptionReason(rawValue: raw) == .routeDisconnected { return .inputChanged }
+                return .interrupted
+            }
+            let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            return .interruptionEnded(resume: AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume))
+        }
+    }
+
+    private enum AudioError: LocalizedError {
+        case noInput
+        var errorDescription: String? { "没有可用的麦克风，请检查音频输入设备" }
     }
 }

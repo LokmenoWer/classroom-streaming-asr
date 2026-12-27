@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 server/recordings/
 server/models/
+server/models-local/
 /config.json
 server/config.json
 /*.apk
@@ -23,3 +24,5 @@ ios/build/
 ios/**/xcuserdata/
 server/recordings-local/
 /.asr-tuning-backup.json
+
+ios/.build/

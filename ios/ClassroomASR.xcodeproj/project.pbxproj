@@ -22,9 +22,11 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		900000000000000000000003 /* App metadata */ = {
+		900000000000000000000003 /* Exceptions for "ClassroomASR" folder in "ClassroomASR" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = (Info.plist,);
+			membershipExceptions = (
+				Info.plist,
+			);
 			target = 700000000000000000000001 /* ClassroomASR */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -32,7 +34,9 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		400000000000000000000002 /* ClassroomASR */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (900000000000000000000003 /* App metadata */,);
+			exceptions = (
+				900000000000000000000003 /* Exceptions for "ClassroomASR" folder in "ClassroomASR" target */,
+			);
 			path = ClassroomASR;
 			sourceTree = "<group>";
 		};
@@ -44,8 +48,20 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		300000000000000000000001 = {isa = PBXFrameworksBuildPhase; files = (); };
-		300000000000000000000002 = {isa = PBXFrameworksBuildPhase; files = (); };
+		300000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		300000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -82,7 +98,9 @@
 			);
 			dependencies = (
 			);
-			fileSystemSynchronizedGroups = (400000000000000000000002 /* ClassroomASR */,);
+			fileSystemSynchronizedGroups = (
+				400000000000000000000002 /* ClassroomASR */,
+			);
 			name = ClassroomASR;
 			productName = ClassroomASR;
 			productReference = 100000000000000000000012 /* ClassroomASR.app */;
@@ -101,7 +119,9 @@
 			dependencies = (
 				900000000000000000000002 /* PBXTargetDependency */,
 			);
-			fileSystemSynchronizedGroups = (400000000000000000000003 /* ClassroomASRTests */,);
+			fileSystemSynchronizedGroups = (
+				400000000000000000000003 /* ClassroomASRTests */,
+			);
 			name = ClassroomASRTests;
 			productName = ClassroomASRTests;
 			productReference = 100000000000000000000013 /* ClassroomASRTests.xctest */;
@@ -127,7 +147,6 @@
 				};
 			};
 			buildConfigurationList = 600000000000000000000001 /* Build configuration list for PBXProject "ClassroomASR" */;
-			preferredProjectObjectVersion = 77;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -136,6 +155,7 @@
 				"zh-Hans",
 			);
 			mainGroup = 400000000000000000000001;
+			preferredProjectObjectVersion = 77;
 			productRefGroup = 400000000000000000000004 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -147,13 +167,37 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		300000000000000000000004 = {isa = PBXResourcesBuildPhase; files = (); };
-		300000000000000000000006 = {isa = PBXResourcesBuildPhase; files = (); };
+		300000000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		300000000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		300000000000000000000003 = {isa = PBXSourcesBuildPhase; files = (); };
-		300000000000000000000005 = {isa = PBXSourcesBuildPhase; files = (); };
+		300000000000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		300000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -206,13 +250,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				INFOPLIST_FILE = ClassroomASR/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = moe.pigqwq.classroomasr;
 				PRODUCT_NAME = ClassroomASR;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -226,13 +270,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				INFOPLIST_FILE = ClassroomASR/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = moe.pigqwq.classroomasr;
 				PRODUCT_NAME = ClassroomASR;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

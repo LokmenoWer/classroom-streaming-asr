@@ -27,6 +27,13 @@ class TranscriptFormatTests(unittest.TestCase):
                          "版本号3.10，误差0.000001%。")
         self.assertEqual(format_transcript("负零点零五零"), "-0.050")
 
+    def test_signed_percentages_fractions_and_explicit_answers(self):
+        for spoken in ("负百分之三点零", "百分之负三点零"):
+            self.assertEqual(format_transcript(spoken), "-3.0%")
+        self.assertEqual(format_transcript("答案是三，结果是二十五。"), "答案是3，结果是25。")
+        for text in ("负四分之三", "答案是三分之一", "结果是一样的", "肩负一项任务"):
+            self.assertEqual(format_transcript(text), text)
+
     def test_english(self):
         self.assertEqual(format_transcript("Page forty-two. Three point one four percent."),
                          "Page 42. 3.14%.")
