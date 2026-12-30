@@ -1,4 +1,5 @@
 cn2an==0.5.24
+cryptography==51.0.1
 funasr==1.4.29
 kaldi-native-fbank==1.23.3
 modelscope==1.40.3
