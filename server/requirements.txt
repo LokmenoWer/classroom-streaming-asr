@@ -6,6 +6,7 @@ modelscope==1.40.3
 numpy==1.26.4
 pandas==2.3.3
 qwen-asr==0.0.6
+rapidfuzz==4.0.0
 soundfile==0.14.0
 text2num==3.1.0
 transformers==4.57.6

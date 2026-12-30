@@ -16,8 +16,10 @@ _CHINESE = re.compile(rf"""
   | {_MONTH}{_DAY}
   | (?P<code>学号|编号|代码) 是? {_DIGIT}+
   | 第{_INTEGER}[页章节题]
-  | (?:百分之负?|负) {_INTEGER}(?:点{_DIGIT}+)?
-  | (?:版本是|版本号|等于|答案是|圆周率是) {_DECIMAL}
+  | (?P<percent>负?百分之|百分之负) {_INTEGER}(?:点{_DIGIT}+)?
+  | (?<![肩担背辜胜欺])负 (?!{_INTEGER}分之) {_INTEGER}(?:点{_DIGIT}+)?
+  | (?:版本是|版本号|等于|答案是|结果是|圆周率是) {_DECIMAL}
+  | (?:等于|答案是|结果是) {_INTEGER} (?=[，,。！？!?；;\s]|$)
   | ^{_DECIMAL}(?=[。！？ ]*$)
 """, re.VERBOSE)
 
@@ -28,14 +30,14 @@ def _chinese(match: re.Match) -> str:
         field = re.sub(rf"{_DIGIT}+", lambda m: cn2an(m[0], "direct"), field, count=1)
 
     # Keep fractional digits as text, including trailing zeros.
-    whole, _, fraction = field.removeprefix("百分之").partition("点")
+    whole, _, fraction = field.replace("百分之", "").partition("点")
     try:
         result = re.sub(_INTEGER, lambda m: str(cn2an(m[0].replace("两", "二"))), whole)
     except ValueError:
         return match[0]  # Ambiguous spoken number, e.g. 三百五.
     if fraction:
         result += "." + cn2an(fraction, "direct")
-    return result.replace("负", "-") + ("%" if field.startswith("百分之") else "")
+    return result.replace("负", "-") + ("%" if match["percent"] else "")
 
 
 _LABELS = {"page", "chapter", "question", "section", "version", "number", "equals"}

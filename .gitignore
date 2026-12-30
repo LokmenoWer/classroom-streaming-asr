@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 server/recordings/
 server/models/
+server/models-local/
 /config.json
 server/config.json
 /*.apk
@@ -21,6 +22,7 @@ android/build/
 ios/DerivedData/
 ios/build/
 ios/**/xcuserdata/
+/ios/Signing.local.xcconfig
 server/recordings-local/
 /.asr-tuning-backup.json
 

@@ -148,16 +148,17 @@ def benchmark(path, report=event):
             raise ValueError("空闲显存不足 4 GB，请在录音结束后关闭服务再测。")
     torch.set_num_threads(cfg.get("draft_threads", asr.DEFAULT_THREADS))
     corrector = asr.create_corrector(cfg)
-    backend = corrector.device
-    if backend.startswith("cuda"):
-        backend += " · " + torch.cuda.get_device_name(corrector.device)
-    report(progress=16, status="测量 7.2 秒语音的校正时间", backend=backend)
-    corrector.correct(asr.Session(), pcm[:32000])
-    start = time.perf_counter()
-    reference = clean(corrector.correct(asr.Session(), pcm))
-    elapsed = time.perf_counter() - start
-    if hasattr(corrector, "executor"):
-        corrector.executor.shutdown()
+    try:
+        backend = corrector.device
+        if backend.startswith("cuda"):
+            backend += " · " + torch.cuda.get_device_name(corrector.device)
+        report(progress=16, status="测量 7.2 秒语音的校正时间", backend=backend)
+        corrector.correct(asr.Session(), pcm[:32000])
+        start = time.perf_counter()
+        reference = clean(corrector.correct(asr.Session(), pcm))
+        elapsed = time.perf_counter() - start
+    finally:
+        asr.close_corrector(corrector)
     del corrector
     gc.collect()
     if len(reference) < 5:
