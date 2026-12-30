@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="transcript_subtitle">v%1$s · 协议 v2 · 任意位置可实时编辑</string>
+    <string name="sync_metrics">待上传 %1$02d:%2$02d · 转写落后 %3$ds%4$s</string>
+    <string name="pending_edit_suffix">" · 待同步修改 %1$d"</string>
+    <string name="server_url_label">服务器地址（以 /ws 结尾）</string>
+    <string name="confirm_composition">请先确认输入法中的文字，再保存</string>
+    <string name="history_count">%1$s  ·  %2$d 份</string>
+    <string name="history_skipped">\n另有 %1$d 份记录暂时无法读取</string>
+    <string name="history_keep_changes">%1$s\n修改仍在这里，可先复制再刷新。</string>
+    <string name="history_starred_title">★  %1$s</string>
+    <string name="history_pause_at">Ⅱ  %1$s</string>
+    <string name="history_play_at">▶  %1$s</string>
+    <string name="history_flag_review">待核对</string>
+    <string name="history_flag_edited">已校订</string>
+    <string name="history_flag_edited_review">待核对  已校订</string>
+</resources>
