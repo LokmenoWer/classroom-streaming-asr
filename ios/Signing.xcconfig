@@ -1,0 +1,2 @@
+// Optional device signing defaults. Keep the team ID out of the shared project.
+#include? "Signing.local.xcconfig"

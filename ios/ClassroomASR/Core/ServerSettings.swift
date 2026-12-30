@@ -9,7 +9,11 @@ struct ServerSettings {
         self.accessToken = accessToken
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, manual: Bool = false) {
+        if !manual && defaults.bool(forKey: DevicePairing.enabledKey) {
+            self = DevicePairing.load()?.settings ?? ServerSettings(serverURL: "", accessToken: "")
+            return
+        }
         func load(_ key: String, _ fallback: String) -> String {
             defaults.string(forKey: key) ?? (Bundle.main.object(forInfoDictionaryKey: fallback) as? String) ?? ""
         }
@@ -20,6 +24,11 @@ struct ServerSettings {
     private var token: String { accessToken.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var url: URL? {
+        if DevicePairing.isDirectory(address) {
+            // This URL identifies the Mac across launches. The directory key
+            // stays on the device and is never appended to a network URL.
+            return DevicePairing(serverURL: address, accessToken: token).directory
+        }
         guard var parts = URLComponents(string: address),
               let scheme = parts.scheme?.lowercased(), ["ws", "wss"].contains(scheme),
               let host = parts.host, !host.isEmpty, host.lowercased() != "your_server_ip",
@@ -41,6 +50,7 @@ struct ServerSettings {
     }
 
     func save(to defaults: UserDefaults = .standard) {
+        defaults.set(false, forKey: DevicePairing.enabledKey)
         defaults.set(address, forKey: "server_url")
         defaults.set(token, forKey: "access_token")
     }

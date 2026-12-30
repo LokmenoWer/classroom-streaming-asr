@@ -20,6 +20,7 @@ final class AudioCapture: Microphone {
 
     func start(_ receive: @escaping (MicrophoneEvent) -> Void) throws {
         dispatchPrecondition(condition: .onQueue(queue))
+        HistoryPlaybackSession.beforeCapture()
         handler = receive
         sessionID += 1
         observeSession()

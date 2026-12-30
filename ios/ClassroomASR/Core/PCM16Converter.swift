@@ -25,17 +25,24 @@ final class PCM16Converter {
             output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: size)
         }
         guard let output else { return .inputChanged }
-        output.frameLength = 0
         var available = true
-        var error: NSError?
-        let result = converter.convert(to: output, error: &error) { _, status in
-            guard available else { status.pointee = .noDataNow; return nil }
-            available = false
-            status.pointee = .haveData
-            return input
+        var data = Data()
+        while true {
+            output.frameLength = 0
+            var error: NSError?
+            let result = converter.convert(to: output, error: &error) { _, status in
+                guard available else { status.pointee = .noDataNow; return nil }
+                available = false
+                status.pointee = .haveData
+                return input
+            }
+            guard result != .error, error == nil, let samples = output.int16ChannelData else { return .inputChanged }
+            if output.frameLength > 0 {
+                data.append(Data(bytes: samples[0], count: Int(output.frameLength) * 2))
+            }
+            if result != .haveData || output.frameLength == 0 { break }
         }
-        guard result != .error, error == nil, let samples = output.int16ChannelData else { return .inputChanged }
-        return .samples(Data(bytes: samples[0], count: Int(output.frameLength) * 2))
+        return .samples(data)
     }
 
     // .noDataNow can leave a partial resampling window in the converter.
