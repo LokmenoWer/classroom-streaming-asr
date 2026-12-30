@@ -27,6 +27,7 @@ if __package__:
     from .audio import AudioBuffer, DRAFT_WINDOWS, SAMPLE_RATE, SEGMENT_DEFAULTS, SegmentCutInfo, pcm_float, pcm_has_speech
     from .corrector_engine import CorrectorEngine
     from .document import LectureDocument
+    from .history import HistoryStore, error_json
     from .mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
     from .storage import LectureStorage, validate_lecture_id
     from .transcript_format import format_transcript, segment_delta
@@ -34,6 +35,7 @@ else:
     from audio import AudioBuffer, DRAFT_WINDOWS, SAMPLE_RATE, SEGMENT_DEFAULTS, SegmentCutInfo, pcm_float, pcm_has_speech
     from corrector_engine import CorrectorEngine
     from document import LectureDocument
+    from history import HistoryStore, error_json
     from mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
     from storage import LectureStorage, validate_lecture_id
     from transcript_format import format_transcript, segment_delta
@@ -511,6 +513,12 @@ class AsrServer:
         self.clients = 0
         self.reload_lock = asyncio.Lock()
         self.lectures: dict[str, LectureSession] = {}
+        self.history: HistoryStore | None = None
+        self.history_clients = 0
+        # A paused V1 capture has both a TXT and a WAV, just like a saved one.
+        self._active_legacy: set[str] = set()
+        self._history_lock = asyncio.Lock()
+        self._editing_saved: str | None = None
 
     async def reload_tuning(self):
         # Never change shared models or cut parameters during a capture.
@@ -745,6 +753,7 @@ class AsrServer:
             session.transcript = session.combined_text()
             if session.text_path:
                 session.text_path.write_text(session.transcript, encoding="utf-8")
+                self._active_legacy.discard(session.text_path.stem)
             if send_done:
                 await websocket.send(json.dumps({
                     "type": "done",
@@ -1385,6 +1394,9 @@ class AsrServer:
             return None, 0
 
         sync_only = data.get("sync_only") is True
+        if self._editing_saved == lecture_id:
+            await self._send_v2_error(websocket, lecture_id, "history_busy", "文稿正在校订，请稍后重试")
+            return None, 0
         lecture = self._get_or_restore_lecture(lecture_id)
         async with lecture.op_lock:
             lecture.connection_gen += 1
@@ -1727,10 +1739,43 @@ class AsrServer:
     # Connection entry point
     # ==================================================================
 
+    async def _history_reply(self, request: dict, paired: bool) -> str | bytes:
+        # Serialize the bounded disk index, but never occupy an ASR worker or
+        # the event loop while reading a class. The recording path only needs
+        # to exclude a simultaneous reopen of the *same* saved document.
+        async with self._history_lock:
+            if self.history is None:
+                fallback = None
+                if RECORDINGS == ROOT / "recordings-local":
+                    fallback = ROOT / "recordings"
+                elif RECORDINGS == ROOT / "recordings":
+                    fallback = ROOT / "recordings-local"
+                self.history = HistoryStore(
+                    RECORDINGS, fallback=fallback,
+                    share_saved=self.config.get("paired_history_scope") == "all_saved",
+                )
+            scope = dict(paired=paired, active_legacy=frozenset(self._active_legacy))
+            ident = request.get("lecture_id")
+            if request.get("op") != "edit" or not isinstance(ident, str):
+                return await asyncio.to_thread(self.history.reply, request, **scope)
+            busy = ident in self.lectures
+            self._editing_saved = ident
+            try:
+                write = asyncio.create_task(asyncio.to_thread(self.history.reply, request, busy=busy, **scope))
+                try:
+                    return await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    # The worker cannot be cancelled once it has started.
+                    # Keep the reopen guard until both files are committed.
+                    await write
+                    raise
+            finally:
+                self._editing_saved = None
+
     async def handle(self, websocket):
         query = parse_qs(urlparse(websocket.request.path).query)
         token = query.get("token", [""])[0]
-        if not secrets.compare_digest(token, self.config["token"]):
+        if not secrets.compare_digest(token.encode(), self.config["token"].encode()):
             await websocket.close(code=4401, reason="访问令牌错误")
             return
 
@@ -1741,22 +1786,25 @@ class AsrServer:
         except Exception:
             pass
 
-        async with self.reload_lock:
-            await self.reload_tuning()
-            session = Session(audio=AudioBuffer(self.config))
-            self.clients += 1
-
+        # Library sockets must not allocate audio queues, trigger model
+        # reloads or prevent tuning changes for the next recording.
+        session: Session | None = None
         lecture: LectureSession | None = None
         lecture_gen: int = 0
+        browsing = False
+        paired = query.get("scope") == ["paired"]
         remote = websocket.remote_address
         log.info("客户端已连接：%s", remote)
         try:
             async for message in websocket:
                 if isinstance(message, bytes):
+                    if browsing:
+                        await websocket.close(code=1008, reason="历史会话连接不能上传录音")
+                        return
                     if lecture is not None:
                         await self._v2_handle_binary(lecture, lecture_gen, message)
                         continue
-                    if not session.started or session.finished or session.paused:
+                    if session is None or not session.started or session.finished or session.paused:
                         continue
                     session.wav.writeframesraw(message)
                     session.samples += len(message) // 2
@@ -1764,8 +1812,36 @@ class AsrServer:
                     session.audio_queue.put_nowait(message)
                     continue
 
-                data = json.loads(message)
+                try:
+                    data = json.loads(message)
+                except (ValueError, RecursionError):
+                    data = None
+                if not isinstance(data, dict):
+                    await websocket.send(error_json("invalid", "请求格式不正确"))
+                    continue
                 action = data.get("type")
+
+                if browsing or action == "history":
+                    if session is not None or action != "history":
+                        await websocket.send(error_json("wrong_mode", "请另开连接浏览历史会话"))
+                        continue
+                    if not browsing:
+                        browsing = True
+                        self.history_clients += 1
+                    if self.config.get("history_enabled", True) is False:
+                        await websocket.send(error_json("disabled", "电脑已关闭历史会话访问"))
+                        continue
+                    await websocket.send(await self._history_reply(data, paired))
+                    continue
+
+                if session is None:
+                    if action != "start":
+                        await websocket.send(error_json("not_started", "请先开始录音"))
+                        continue
+                    async with self.reload_lock:
+                        await self.reload_tuning()
+                        session = Session(audio=AudioBuffer(self.config))
+                        self.clients += 1
 
                 if lecture is not None:
                     if action == "start":
@@ -1786,6 +1862,7 @@ class AsrServer:
                     RECORDINGS.mkdir(exist_ok=True)
                     name = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
                     session.text_path = RECORDINGS / f"{name}.txt"
+                    self._active_legacy.add(name)
                     session.wav = wave.open(str(RECORDINGS / f"{name}.wav"), "wb")
                     session.wav.setnchannels(1)
                     session.wav.setsampwidth(2)
@@ -1814,6 +1891,8 @@ class AsrServer:
             try:
                 if lecture is not None:
                     await self._send_v2_error(websocket, lecture.lecture_id, "server_error", str(exc))
+                elif browsing:
+                    await websocket.send(error_json("history_error", "暂时无法读取历史记录"))
                 else:
                     await websocket.send(json.dumps({"type": "error", "message": str(exc)}))
             except websockets.ConnectionClosed:
@@ -1822,10 +1901,15 @@ class AsrServer:
             try:
                 if lecture is not None:
                     await self._v2_on_disconnect(lecture, lecture_gen)
-                else:
+                elif session is not None:
                     await self.finish(websocket, session, send_done=False)
             finally:
-                self.clients -= 1
+                if session is not None:
+                    if session.text_path:
+                        self._active_legacy.discard(session.text_path.stem)
+                    self.clients -= 1
+                if browsing:
+                    self.history_clients -= 1
             log.info("客户端已断开：%s", remote)
 
     async def health_request(self, connection, request):
@@ -1835,6 +1919,8 @@ class AsrServer:
                 "draft": f"Paraformer {self.config.get('draft_ms', 300)}ms {self.recognizer.device}",
                 "draft_threads": self.config.get("draft_threads", DEFAULT_THREADS),
                 "clients": self.clients,
+                "history_clients": self.history_clients,
+                "history_version": 1 if self.config.get("history_enabled", True) else 0,
                 "corrector": "Qwen3-ASR-1.7B " + self.corrector.device,
                 "corrector_backend": self.corrector.backend,
                 "acoustic_coverage": bool(getattr(self.corrector, "acoustic", None)

@@ -87,6 +87,12 @@ def _repair_and_measure_wav(wav_path: Path, sample_rate: int = SAMPLE_RATE) -> i
         data_bytes -= 1
         with wav_path.open("r+b") as fh:
             fh.truncate(WAV_HEADER_SIZE + data_bytes)
+    # Reopening a saved lecture is normally a read. Avoid changing its
+    # modification time, which is also the date fallback for old recordings.
+    with wav_path.open("rb") as fh:
+        header = fh.read(WAV_HEADER_SIZE)
+    if header[4:8] == struct.pack("<I", 36 + data_bytes) and header[40:44] == struct.pack("<I", data_bytes):
+        return data_bytes // BYTES_PER_SAMPLE
     with wav_path.open("r+b") as fh:
         fh.seek(4)
         fh.write(struct.pack("<I", 36 + data_bytes))

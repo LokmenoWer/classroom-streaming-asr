@@ -1283,6 +1283,28 @@ class LectureDocument:
     # Client edits (idempotent, version-mapped, deferred retry)
     # ------------------------------------------------------------------
 
+    def revise_saved_segment(self, segment_id: str, text: str, edit_id: str) -> None:
+        """Edit one exact segment of a saved, revision-checked document.
+
+        Adjacent silent/failed segments can all have the same character
+        offset. Keep the edit bound to its original audio and preserve all
+        recognition, gap and conflict evidence, even for an empty segment.
+        """
+        index = self._index_of(segment_id)
+        if index < 0 or self.segments[index].kind != "speech":
+            raise ValueError("unknown speech segment")
+        segment = self.segments[index]
+        if segment.text == text:
+            return
+        segment.user_edits.append(UserEditPatch(
+            segment.text, text, end_hint=len(segment.last_asr_text), edit_id=edit_id,
+        ))
+        segment.text = text
+        segment.user_touched_boundary = True
+        segment.asr_version += 1
+        self._record_applied_edit_id(edit_id)
+        self._record_version_snapshot(index)
+
     def apply_client_edit(
         self, edit_id: str, base_version: int, ops: list[dict]
     ) -> tuple[str, dict | None]:

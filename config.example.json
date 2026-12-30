@@ -3,6 +3,8 @@
   "port": 14514,
   "serverUrl": "ws://YOUR_SERVER_IP:14514/ws",
   "token": "replace-with-a-long-random-token",
+  "history_enabled": true,
+  "paired_history_scope": "paired",
   "streaming_device": "cpu",
   "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
   "qwen_model": "server/models/Qwen3-ASR-1.7B",
