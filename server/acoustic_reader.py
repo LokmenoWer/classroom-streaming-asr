@@ -1,5 +1,7 @@
 """Independent frame evidence for the same immutable PCM window as the MLX decoder."""
+import asyncio
 import logging
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
@@ -8,12 +10,12 @@ if __package__:
     from .acoustic_model import VOCAB, model_folder, verify_model
     from .acoustic_timeline import Peak, Reading, Rival
     from .mlx_window import letters, resample
-    from .audio import SAMPLE_RATE
+    from .audio import AudioReview, SAMPLE_RATE, pcm_float
 else:
     from acoustic_model import VOCAB, model_folder, verify_model
     from acoustic_timeline import Peak, Reading, Rival
     from mlx_window import letters, resample
-    from audio import SAMPLE_RATE
+    from audio import AudioReview, SAMPLE_RATE, pcm_float
 
 _SPECIAL = re.compile(r"<\|[^<>]+\|>")
 
@@ -91,6 +93,28 @@ def _rivals(logits, blank, decode):
     return tuple(rivals)
 
 
+def _review_logits(logits, blank, tokenizer):
+    """Use the automatic language and event queries, not an energy threshold."""
+    if logits.size(0) <= 4:
+        return None
+    no_voice, speech, chinese = (tokenizer.piece_to_id(tag) for tag in
+                                 ("<|nospeech|>", "<|Speech|>", "<|zh|>"))
+    if min(no_voice, speech, chinese) <= 0:
+        return None
+    tags = logits[:4].softmax(-1)
+    frames = logits[4:]
+    if tags[0, no_voice] >= .98 and tags[2, speech] < .05:
+        # One possible syllable anywhere, including at the edges, vetoes
+        # classifying this entire window as background.
+        if frames.softmax(-1)[:, blank].min() >= .95:
+            return AudioReview(non_speech=True)
+    elif tags[2, speech] >= .90 and tags[0, chinese] >= .90:
+        words = _read_peaks(frames, blank, tokenizer.decode).words
+        if len(words) >= 4 and len(set(words)) >= 3:
+            return AudioReview(words=words)
+    return None
+
+
 class FrameReader:
     """Pinned local FunASR encoder. Never fetch or run code from a model directory."""
 
@@ -161,6 +185,64 @@ class FrameReader:
             track = _read_peaks(*args)
             return track._replace(rivals=_rivals(*args))
 
+    def _auto_review(self, audio):
+        import torch
+
+        with torch.inference_mode():
+            x, lengths = self.frontend(torch.from_numpy(audio)[None, :], [audio.size])
+            query = self.query.clone()
+            query[0, 0] = self.model.lid_dict["auto"]
+            prefix = self.model.embed(query)
+            logits = self._logits(torch.cat((prefix, x), dim=1), lengths + prefix.size(1), 0)
+            return _review_logits(logits, self.model.blank_id, self.tokenizer)
+
+    def _local_speech(self, audio):
+        """Short speech can vanish in the context of a long noisy window.
+
+        Cover both edges with overlapping 800 ms views. Project only the
+        event query, never the whole frame-by-vocabulary matrix per view.
+        """
+        import numpy as np
+        import torch
+
+        width = 8 * SAMPLE_RATE // 10
+        count = 1 + math.ceil((audio.size - width) / (width // 2))
+        starts = np.linspace(0, audio.size - width, count, dtype=int)
+        # The very first/last syllable has no neighbouring window on one
+        # side. Give it a second view with a short silent margin. This
+        # padding is only for the veto and never enters the stored audio.
+        margin = width // 4
+        windows = np.stack([
+            np.pad(audio[:width - margin], (margin, 0)),
+            *(audio[i:i + width] for i in starts),
+            np.pad(audio[-(width - margin):], (0, margin)),
+        ])
+        count = len(windows)
+        speech = self.tokenizer.piece_to_id("<|Speech|>")
+        with torch.inference_mode():
+            query = self.query.clone()
+            query[0, 0] = self.model.lid_dict["auto"]
+            prefix = self.model.embed(query)
+            x, lengths = self.frontend(torch.from_numpy(windows), [width] * count)
+            signal = torch.cat((prefix.expand(count, -1, -1), x), dim=1)
+            encoded = _encode(self.model.encoder, signal, lengths + prefix.size(1))
+            scores = self.model.ctc.ctc_lo(encoded[:, 2]).softmax(-1)[:, speech]
+            # Be more conservative for isolated edge cues. Elsewhere the
+            # windows overlap and can provide two consecutive observations.
+            return bool(not torch.isfinite(scores).all()
+                        or (scores[:2] >= .75).any() or (scores[-2:] >= .75).any()
+                        or (scores >= .95).any()
+                        or ((scores[1:] >= .90) & (scores[:-1] >= .90)).any())
+
+    def review(self, audio):
+        first = self._auto_review(audio)
+        if first is None or not first.non_speech:
+            return first
+        # Require two explicit no-speech decisions. Blank text alone is
+        # never enough to treat a failed clip as covered.
+        second = self._auto_review(resample(audio, 1.04))
+        return first if second == first and not self._local_speech(audio) else None
+
 
 class FrameJob:
     """Own one immutable window. A second pass is only needed for disputed gaps."""
@@ -226,6 +308,14 @@ class AcousticWorker:
         self._reader = reader
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-frames")
         self._pending = None
+
+    async def review(self, pcm: bytes) -> AudioReview | None:
+        """Save-only review. Never queue behind an in-flight live read."""
+        if (not 2 * SAMPLE_RATE <= len(pcm) // 2 <= 28 * SAMPLE_RATE
+                or self._pending is not None and not self._pending.done()):
+            return None
+        future = self._pending = self._pool.submit(self._reader.review, pcm_float(pcm))
+        return await asyncio.wrap_future(future)
 
     def submit(self, audio):
         # The previous window may already have fallen back to the draft.

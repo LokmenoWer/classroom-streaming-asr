@@ -1,6 +1,7 @@
 """Stateful asynchronous ASR correction, relistening, and dynamic finalization engine."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections import Counter, OrderedDict
@@ -18,7 +19,7 @@ if __package__:
         _repeat_at_cut,
         _retain_spoken_particle,
     )
-    from .audio import SAMPLE_RATE, SegmentCutInfo
+    from .audio import AudioReview, SAMPLE_RATE, SegmentCutInfo, quiet_split
     from .semantic import (
         _NEGATION_RISK_RE,
         _NUMBER_RISK_RE,
@@ -51,7 +52,7 @@ else:
         _repeat_at_cut,
         _retain_spoken_particle,
     )
-    from audio import SAMPLE_RATE, SegmentCutInfo
+    from audio import AudioReview, SAMPLE_RATE, SegmentCutInfo, quiet_split
     from semantic import (
         _NEGATION_RISK_RE,
         _NUMBER_RISK_RE,
@@ -504,6 +505,7 @@ class CorrectorEngine:
         read_context_fn: Callable[[bytes, str, str, float], Awaitable[str]] | None = None,
         verify_draft_fn: Callable[[bytes, str], Awaitable[tuple[str, bool, bool]]] | None = None,
         verify_boundary_fn: Callable[[bytes, str], Awaitable[tuple[str, bool, bool]]] | None = None,
+        review_empty_fn: Callable[[bytes], Awaitable[AudioReview | None]] | None = None,
     ):
         raw_cfg = config or {}
         cfg = ENGINE_DEFAULTS | raw_cfg
@@ -513,6 +515,8 @@ class CorrectorEngine:
         self.read_context_fn = read_context_fn if speculative else None
         self.verify_draft_fn = verify_draft_fn if speculative else None
         self.verify_boundary_fn = verify_boundary_fn if speculative else None
+        self.review_empty_fn = review_empty_fn
+        self.verified_background: list[tuple[int, int]] = []
         self.read_audio_fn = read_audio_fn
         self.on_patch = on_patch
         self.long_silence_seconds = float(cfg["long_silence_seconds"])
@@ -2205,14 +2209,52 @@ class CorrectorEngine:
             if any(s is None for s in segs) or segs[0].sample_start < sample_offset < segs[-1].sample_end:
                 del self._pending_jobs[key]
 
+    async def _review_failed_cut(self, sid, target, pcm, draft) -> AudioReview | None:
+        """An independent read must corroborate any recovery after the ordinary retry."""
+        def current():
+            seg = self.document.get_segment(sid)
+            return (not self._closed and target.needs_retry(seg) and not seg.user_edits
+                    and not seg.user_touched_boundary and not seg.valid_passes)
+
+        if not self.review_empty_fn or not current() or self._crosses_barrier(target.start, target.end):
+            return None
+        review = await self.review_empty_fn(pcm)
+        if review is None or not current():
+            return None
+        if review.non_speech:
+            return review if not (draft.strip() or target.raw.strip() or review.words) else None
+        if not review.words:
+            return None
+        if draft.strip() or target.raw.strip():
+            # Never replace a conflicting draft with the independent model's guess.
+            existing = target.raw or draft
+            if normalize_words(existing) == review.words == normalize_words(draft or existing):
+                return AudioReview(words=existing)
+            return None
+
+        # Two whole-window calls gave no text. Change the window, not the
+        # prompt. Require both halves and exact agreement on all spoken words.
+        cut = quiet_split(pcm)
+        if cut is None:
+            return None
+        parts = []
+        for piece in (pcm[:cut], pcm[cut:]):
+            text, echo, failed, _ = await self._call_qwen_detailed(piece, None)
+            if not current() or failed or echo or not text:
+                return None
+            parts.append(text)
+        joined = _join_texts(*parts)
+        return AudioReview(words=joined) if normalize_words(joined) == review.words else None
+
     async def on_save_finalize(self) -> list[str]:
-        """Retry failed segments once, stop auto-revisions, finalize complete clauses, return remaining failed IDs."""
-        # BEFORE closing, retry any genuinely failed=True segment ONCE with context_hint=None.
+        """Retry failed cuts, review unresolved blanks and report remaining failures."""
         if not self._closed:
             to_retry = [
                 (seg.id, _CorrectionTarget.of(seg)) for seg in self.document.unfinalized_segments()
                 if seg.kind == "speech" and seg.failed and not seg.edit_conflict
             ]
+            # Bound extra work for a long recording with many failed cuts.
+            review_budget = 5.0
             for sid, target in to_retry:
                 # A previous retry may have yielded to an edit or another save.
                 if self._closed or not target.needs_retry(self.document.get_segment(sid)):
@@ -2222,7 +2264,7 @@ class CorrectorEngine:
                 except Exception as exc:
                     log.warning("Save retry read_audio_fn failed for %s: %s", sid, exc)
                     continue
-                if not pcm:
+                if not pcm or len(pcm) != 2 * (target.end - target.start):
                     continue
                 raw_qwen, is_echo, failed, raised_exc = await self._call_qwen_detailed(pcm, None)
                 seg_now = self.document.get_segment(sid)
@@ -2240,8 +2282,30 @@ class CorrectorEngine:
                 candidate, format_ok = _whole_segment_candidate(
                     "" if failed or is_echo else raw_qwen, draft_norm, is_benign_short
                 )
+                background = False
+                if (self.review_empty_fn and not raw_qwen and not is_echo and not raised_exc
+                        and not is_benign_short and review_budget > 0):
+                    started = asyncio.get_running_loop().time()
+                    try:
+                        async with asyncio.timeout(min(3.0, review_budget)):
+                            review = await self._review_failed_cut(sid, target, pcm, draft_text)
+                    except Exception as exc:
+                        log.warning("空段复核未完成 (%s, %s)，保留失败提示", sid, type(exc).__name__)
+                        review = None
+                    finally:
+                        review_budget -= asyncio.get_running_loop().time() - started
+                    seg_now = self.document.get_segment(sid)
+                    if self._closed or not target.needs_retry(seg_now):
+                        continue
+                    if review is not None:
+                        background = review.non_speech
+                        if review.words:
+                            candidate, format_ok = _whole_segment_candidate(review.words, draft_norm, False)
+                        if background or candidate:
+                            log.info("空段复核 %s [%d,%d) %s", sid, target.start, target.end,
+                                     "确认非语音" if background else "交叉验证通过")
                 if not candidate:
-                    if is_benign_short and format_ok and not raised_exc:
+                    if background or (is_benign_short and format_ok and not raised_exc):
                         self._failed_segments.discard(seg_now.id)
                         seg_now_asr = _raw_asr_text(seg_now)
                         p_benign = self.document.apply_asr_update(
@@ -2249,7 +2313,7 @@ class CorrectorEngine:
                             [{
                                 "id": seg_now.id,
                                 "text": seg_now_asr,
-                                "state": "provisional",
+                                "state": "finalized" if background else "provisional",
                                 "sample_start": seg_now.sample_start,
                                 "sample_end": seg_now.sample_end,
                                 "uncertain": bool(seg_now_asr and not _is_empty_or_punct_only(seg_now_asr)),
@@ -2259,6 +2323,8 @@ class CorrectorEngine:
                             }],
                             expected_asr_versions={seg_now.id: seg_now.asr_version},
                         )
+                        if background and p_benign is not None:
+                            self.verified_background.append((target.start, target.end))
                         await self._emit_patch(p_benign)
                     continue
                 comp = assess_completeness(candidate)

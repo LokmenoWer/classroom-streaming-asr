@@ -24,6 +24,28 @@ class SegmentCutInfo:
     speech_ratio: float
 
 
+@dataclass(frozen=True)
+class AudioReview:
+    """Independent evidence, never a replacement transcript on its own."""
+    non_speech: bool = False
+    words: str = ""
+
+
+def quiet_split(pcm: bytes) -> int | None:
+    """Byte offset inside a quiet 100 ms valley in the middle third."""
+    if len(pcm) < 6 * SAMPLE_RATE * 2:
+        return None
+    frames = pcm_float(pcm[:len(pcm) // FRAME_BYTES * FRAME_BYTES]).reshape(-1, FRAME_BYTES // 2)
+    energy = np.mean(frames * frames, axis=1)
+    windows = np.lib.stride_tricks.sliding_window_view(energy, 10)
+    lo, hi = len(energy) // 3, 2 * len(energy) // 3
+    peaks = windows[lo:hi].max(axis=1)
+    index = int(peaks.argmin())
+    if peaks[index] >= np.percentile(energy, 85) * .1:
+        return None
+    return (lo + index + 5) * FRAME_BYTES
+
+
 def pcm_float(pcm):
     return np.multiply(np.frombuffer(pcm, dtype="<i2"), 1 / 32768, dtype=np.float32)
 

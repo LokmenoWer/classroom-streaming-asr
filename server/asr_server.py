@@ -10,6 +10,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import wave
 from collections import deque
 from contextlib import nullcontext
@@ -200,13 +201,19 @@ def _recognized_ranges(lecture: "LectureSession"):
     yield from lecture.handled_silence_ranges
 
 
-def _compute_recognized_samples(lecture: "LectureSession") -> int:
-    cursor = 0
-    for start, end in _merge_intervals(_recognized_ranges(lecture)):
-        if start > cursor:
-            break
-        cursor = end
-    return min(cursor, lecture.storage.acked_audio_samples)
+def _recognition_positions(lecture: "LectureSession") -> tuple[int, int]:
+    """Latest successful endpoint for live lag, and gap-free prefix for auditing.
+
+    Neither position proves a complete save. That requires the union of the
+    ranges below, even if the last segment ends exactly at the end of the WAV.
+    """
+    acked = lecture.storage.acked_audio_samples
+    ranges = _merge_intervals((max(0, start), min(acked, end))
+                              for start, end in _recognized_ranges(lecture))
+    if not ranges:
+        return 0, 0
+    prefix = ranges[0][1] if ranges[0][0] == 0 else 0
+    return ranges[-1][1], prefix
 
 
 def _compute_uncovered_samples(lecture: "LectureSession") -> int:
@@ -235,6 +242,7 @@ class LectureSession:
     engine: CorrectorEngine | None = None
     state: str = "recording"  # "recording" | "paused" | "saved"
     recognized_samples: int = 0
+    contiguous_recognized_samples: int = 0
     cache: dict = field(default_factory=dict)
     current_draft_seg_id: str | None = None
     current_draft_text: str = ""
@@ -266,14 +274,24 @@ class LectureSession:
     last_failed_segments: list[str] = field(default_factory=list)
     final_complete: bool | None = None
     final_issues: list[str] = field(default_factory=list)
+    created_at_ms: int = field(default_factory=lambda: time.time_ns() // 1_000_000)
 
     @property
     def final_text(self) -> str:
         return self.doc.rendered_text()
 
     def recompute_recognized_samples(self) -> int:
-        self.recognized_samples = _compute_recognized_samples(self)
+        self.recognized_samples, self.contiguous_recognized_samples = _recognition_positions(self)
         return self.recognized_samples
+
+    def progress(self) -> dict[str, int]:
+        acked = self.storage.acked_audio_samples
+        return {
+            "acked_audio_samples": acked,
+            "processed_samples": min(acked, max(0, self.processed_samples)),
+            "recognized_samples": self.recognized_samples,
+            "contiguous_recognized_samples": self.contiguous_recognized_samples,
+        }
 
     def record_silence_range(self, sample_start: int, sample_end: int) -> None:
         if sample_end > sample_start:
@@ -291,10 +309,9 @@ class LectureSession:
         return {
             "protocol_version": 2,
             "lecture_id": self.lecture_id,
+            "created_at_ms": self.created_at_ms,
             "state": self.state,
-            "acked_audio_samples": self.storage.acked_audio_samples,
-            "recognized_samples": self.recognized_samples,
-            "processed_samples": self.processed_samples,
+            **self.progress(),
             "handled_silence_ranges": list(self.handled_silence_ranges),
             "paused_pre_seg_id": paused_pre_seg_id,
             "after_pause_marker": self.after_pause_marker,
@@ -306,18 +323,19 @@ class LectureSession:
         }
 
     def snapshot(self) -> dict:
-        return self.doc.snapshot_dict(
+        snap = self.doc.snapshot_dict(
             acked_audio_samples=self.storage.acked_audio_samples,
             recognized_samples=self.recognized_samples,
         )
+        snap.update(self.progress())
+        return snap
 
     def ready_payload(self) -> dict:
         snap = self.snapshot()
         return {
             "type": "ready",
             "recording": self.lecture_id,
-            "acked_audio_samples": self.storage.acked_audio_samples,
-            "recognized_samples": self.recognized_samples,
+            **self.progress(),
             "doc_version": self.doc.doc_version,
             "applied_edit_ids": list(self.doc.applied_edit_ids),
             "completed_event_ids": list(self.doc.completed_event_ids),
@@ -786,8 +804,7 @@ class AsrServer:
                     lecture,
                     {
                         "type": "doc_patch",
-                        "acked_audio_samples": lecture.storage.acked_audio_samples,
-                        "recognized_samples": lecture.recognized_samples,
+                        **lecture.progress(),
                         **patch,
                     },
                 )
@@ -830,14 +847,19 @@ class AsrServer:
 
     def _build_engine(self, lecture: LectureSession) -> CorrectorEngine:
         async def _on_patch(patch: dict):
+            # Report the result of this cut in its patch, even when no
+            # subsequent audio arrives to elicit another acknowledgement.
+            lecture.recompute_recognized_samples()
             await self._send_v2_patch(lecture, patch, persist=True)
 
+        acoustic = getattr(self.corrector, "acoustic", None) if isinstance(self.corrector, MLXQwenCorrector) else None
         return CorrectorEngine(
             document=lecture.doc,
             correct_fn=self._make_correct_fn(lecture),
             read_audio_fn=lecture.storage.read_pcm,
             config=self.config,
             on_patch=_on_patch,
+            review_empty_fn=getattr(acoustic, "review", None),
             verify_draft_fn=(
                 self.corrector.verify_draft_async if isinstance(self.corrector, MLXQwenCorrector) else None
             ),
@@ -864,8 +886,13 @@ class AsrServer:
             proc_samples = int(state.get("processed_samples", rec_samples))
             paused_pre_seg_id = state.get("paused_pre_seg_id")
             raw_final_complete = state.get("final_complete")
+            created = state.get("created_at_ms")
+            if type(created) is not int or not 0 < created <= 253402300799000:
+                info = storage.wav_path.stat()
+                created = int(getattr(info, "st_birthtime", info.st_mtime) * 1000)
             lecture = LectureSession(
                 lecture_id=lecture_id,
+                created_at_ms=created,
                 storage=storage,
                 doc=doc,
                 audio=AudioBuffer(self.config, start_sample=proc_samples),
@@ -1182,9 +1209,7 @@ class AsrServer:
                         lecture,
                         {
                             "type": "progress",
-                            "acked_audio_samples": lecture.storage.acked_audio_samples,
-                            "recognized_samples": lecture.recognized_samples,
-                            "processed_samples": lecture.processed_samples,
+                            **lecture.progress(),
                         },
                     )
                 continue
@@ -1243,9 +1268,7 @@ class AsrServer:
                     lecture,
                     {
                         "type": "progress",
-                        "acked_audio_samples": lecture.storage.acked_audio_samples,
-                        "recognized_samples": lecture.recognized_samples,
-                        "processed_samples": lecture.processed_samples,
+                        **lecture.progress(),
                     },
                 )
 
@@ -1399,8 +1422,7 @@ class AsrServer:
                 lecture,
                 {
                     "type": "audio_ack",
-                    "acked_audio_samples": lecture.storage.acked_audio_samples,
-                    "recognized_samples": lecture.recognized_samples,
+                    **lecture.progress(),
                 },
             )
             return
@@ -1426,8 +1448,7 @@ class AsrServer:
             lecture,
             {
                 "type": "audio_ack",
-                "acked_audio_samples": acked,
-                "recognized_samples": lecture.recognized_samples,
+                **lecture.progress(),
             },
             expected_gen=conn_gen,
         )
@@ -1625,6 +1646,8 @@ class AsrServer:
         await self._v2_drain_pipeline(lecture, final_flush=True, final_reason="save")
         await self._replay_pending_correction_segments(lecture)
         failed = await lecture.engine.on_save_finalize() if lecture.engine is not None else []
+        for start, end in getattr(lecture.engine, "verified_background", ()):
+            lecture.record_silence_range(start, end)
         failed_ids = dict.fromkeys(failed)
         for seg in lecture.doc.segments:
             if seg.kind == "speech" and seg.failed:
