@@ -1,0 +1,4 @@
+# Standalone streaming recognition. The ONNX runtime is bundled by sherpa-onnx.
+sherpa-onnx==2.0.4
+numpy==1.26.4
+websockets==13.1

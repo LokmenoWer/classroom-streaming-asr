@@ -2,6 +2,7 @@
 
 中文课堂实时语音转录系统。Android App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
+- **[Sherpa-ONNX 轻量模式](#sherpa-onnx-轻量模式)** 可在没有显卡的服务器上单模型转写，提供中文和中英双语预设。见 [2 核 2 GB 实测](docs/sherpa-onnx.md)。
 - **Paraformer Streaming**：CPU 上生成约 480ms 延迟的快速草稿。
 - **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 结合上下文校正短句并补充标点。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
@@ -27,8 +28,8 @@ Android 麦克风
     │ 16kHz / 单声道 / PCM16 / WebSocket
     ▼
 电脑 WebSocket 服务
-    ├─ Paraformer Streaming → 快速草稿
-    ├─ Qwen3-ASR-1.7B     → 短句上下文校正
+    ├─ Paraformer 或 Sherpa-ONNX → 流式草稿
+    ├─ Qwen3-ASR-1.7B（可选）   → 短句上下文校正
     └─ recordings/        → WAV + 人工修改后的 TXT
 ```
 
@@ -36,7 +37,7 @@ Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责
 
 ## 环境要求
 
-### 电脑
+### 电脑（默认双模型方案）
 
 - Windows 10 / 11（已在 Windows 11 验证）
 - Python 3.11
@@ -65,6 +66,34 @@ cd classroom-streaming-asr
 ```
 
 ## 2. 创建 Python 环境并安装依赖
+
+### Sherpa-ONNX 轻量模式
+
+若只需实时转写，可在独立 Python 3.11 或 3.12 环境安装轻量依赖。以下命令会准备一个流式模型，关闭 Qwen 二次校正。不需要 PyTorch、FunASR 或 CUDA。手机端仍可暂停、编辑、续录、保存 WAV 和 TXT。单模型不会自动补标点，同音字和术语请对照录音核实。
+
+**Linux**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements-sherpa.txt
+.venv/bin/python scripts/prepare_sherpa.py --preset zh-en
+.venv/bin/python -u server/asr_server.py
+```
+
+**Windows CMD**
+
+```bat
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r server\requirements-sherpa.txt
+.venv\Scripts\python.exe scripts\prepare_sherpa.py --preset zh-en
+.venv\Scripts\python.exe -u server\asr_server.py
+```
+
+`zh-en` 支持中英双语，模型约 199 MB。更在意内存时，可将参数换成 `--preset zh`，使用约 25 MB 的中文 14M 模型。准备脚本校验固定版本的模型文件并试加载。首次运行会生成随机令牌，服务仅监听 `127.0.0.1`。如果已有 `config.json`，脚本会打印需合并的字段并保留原文件。
+
+跳过下方 CUDA 安装和第 3 节。手机在可信局域网中连接时，按第 4 节设置 `host` 和 `serverUrl` 后重启服务。外网使用 WSS 反向代理或受保护的隧道。访问 `/health` 可检查 `streaming_backend` 和 `corrector_backend` 是否为 `sherpa-onnx` 和 `none`。详见[离线模型、硬件实测和复测步骤](docs/sherpa-onnx.md)。
+
+### 默认 Paraformer 与 Qwen 方案
 
 在项目根目录执行：
 
@@ -97,13 +126,13 @@ python -m venv .venv
 
 ## 4. 创建全局配置
 
-复制示例配置：
+已有配置请直接编辑并保留生成的模型字段和令牌。首次手动创建配置时执行以下命令。
 
 ```bat
-copy config.example.json config.json
+if not exist config.json copy config.example.json config.json
 ```
 
-编辑根目录的 `config.json`：
+编辑根目录的 `config.json`，以下是默认双模型方案的部分字段。
 
 ```json
 {
@@ -123,6 +152,9 @@ copy config.example.json config.json
 | `port` | 电脑端 WebSocket 端口 |
 | `serverUrl` | **手机访问电脑**的地址，必须包含 `/ws` |
 | `token` | App 与服务端共用的访问令牌 |
+| `streaming_backend` | 默认 `funasr`，也支持 `sherpa-onnx` |
+| `model` | FunASR 模型名称或本地目录。Sherpa-ONNX 使用本地模型目录 |
+| `qwen_backend` | 默认 `pytorch`。设为 `none` 可直接采用流式模型的分段结果 |
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
 | `qwen_model` | Qwen 本地模型目录，支持相对项目根目录的路径 |
 | `context` | 课堂领域和术语提示，可按课程修改 |
@@ -160,12 +192,14 @@ set PYTHONUTF8=1
 http://127.0.0.1:14514/health
 ```
 
-正常结果示例：
+默认双模型方案的结果示例：
 
 ```json
 {
   "status": "ok",
   "draft": "Paraformer 480ms CPU",
+  "streaming_backend": "funasr",
+  "corrector_backend": "pytorch",
   "corrector": "Qwen3-ASR-1.7B cuda:0"
 }
 ```
@@ -321,4 +355,4 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 
 项目源码使用 [MIT License](LICENSE)。
 
-FunASR、Qwen、PyTorch、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
+Sherpa-ONNX、FunASR、Qwen、PyTorch、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
