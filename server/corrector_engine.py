@@ -511,7 +511,8 @@ class CorrectorEngine:
         cfg = ENGINE_DEFAULTS | raw_cfg
         self.document = document
         self.correct_fn = correct_fn
-        speculative = cfg.get("mlx_speculative", True)
+        speech_cpp = cfg.get("qwen_backend", "auto").lower() == "speech.cpp"
+        speculative = cfg.get("speech_cpp_speculative" if speech_cpp else "mlx_speculative", True)
         self.read_context_fn = read_context_fn if speculative else None
         self.verify_draft_fn = verify_draft_fn if speculative else None
         self.verify_boundary_fn = verify_boundary_fn if speculative else None

@@ -533,8 +533,9 @@ async def _run_real_wav_async(
     *,
     start_sec: float = 0.0,
     duration_sec: float | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Replay a real WAV slice through real local Paraformer + MLX Qwen3-ASR + CorrectorEngine."""
+    """Replay a WAV slice through Paraformer and the configured correction backend."""
     import os
     from types import SimpleNamespace
 
@@ -553,13 +554,9 @@ async def _run_real_wav_async(
 
     root_dir = Path(__file__).resolve().parent
     os.environ.setdefault("MODELSCOPE_CACHE", str(root_dir / "models"))
-    config = asr_server.load_config()
-
-    corrector = asr_server.create_corrector(config)
-    recognizer = asr_server.StreamingRecognizer(
-        config["model"],
-        config.get("streaming_device", "cpu"),
-        config.get("draft_threads", asr_server.DEFAULT_THREADS),
+    config = (
+        asr_server.load_config() if config_path is None
+        else json.loads(config_path.read_text(encoding="utf-8"))
     )
 
     doc = LectureDocument(lecture_id=f"eval_{wav_path.stem}")
@@ -633,19 +630,25 @@ async def _run_real_wav_async(
     async def _timed_verify_boundary(chunk_pcm, boundary_text):
         return await _timed_correct_fn(chunk_pcm, boundary_text=boundary_text)
 
-    engine = CorrectorEngine(
-        document=doc,
-        correct_fn=_timed_correct_fn,
-        read_audio_fn=_read_audio_fn,
-        config=config,
-        read_context_fn=_timed_read_context if hasattr(corrector, "read_context_async") else None,
-        verify_draft_fn=_timed_verify_draft if hasattr(corrector, "verify_draft_async") else None,
-        verify_boundary_fn=(
-            _timed_verify_boundary if hasattr(corrector, "verify_boundary_async") else None
-        ),
-    )
-
+    corrector = asr_server.create_corrector(config)
     try:
+        recognizer = asr_server.StreamingRecognizer(
+            config["model"],
+            config.get("streaming_device", "cpu"),
+            config.get("draft_threads", asr_server.DEFAULT_THREADS),
+        )
+        engine = CorrectorEngine(
+            document=doc,
+            correct_fn=_timed_correct_fn,
+            read_audio_fn=_read_audio_fn,
+            config=config,
+            read_context_fn=_timed_read_context if hasattr(corrector, "read_context_async") else None,
+            verify_draft_fn=_timed_verify_draft if hasattr(corrector, "verify_draft_async") else None,
+            verify_boundary_fn=(
+                _timed_verify_boundary if hasattr(corrector, "verify_boundary_async") else None
+            ),
+        )
+
         current_seg_id: str | None = None
         current_draft_text = ""
         packet_bytes = FRAME_BYTES * 10  # 100 ms packets
@@ -762,9 +765,12 @@ def run_real_wav_benchmark(
     *,
     start_sec: float = 0.0,
     duration_sec: float | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Replay a real WAV file slice through real local Paraformer + MLX Qwen3-ASR + CorrectorEngine."""
-    return asyncio.run(_run_real_wav_async(wav_path, start_sec=start_sec, duration_sec=duration_sec))
+    """Replay a WAV slice using the server config or a separate JSON file."""
+    return asyncio.run(_run_real_wav_async(
+        wav_path, start_sec=start_sec, duration_sec=duration_sec, config_path=config_path
+    ))
 
 
 def _format_cer(chars: dict) -> str:
@@ -837,7 +843,8 @@ def _format_report(metrics: EvalMetrics) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate classroom streaming ASR quality (punctuation-preserving).")
     parser.add_argument("--synthetic", action="store_true", help="Run built-in 5-scenario synthetic benchmark.")
-    parser.add_argument("--real-wav", type=Path, help="Replay real 16kHz PCM16 WAV through local Paraformer + MLX Qwen3-ASR + CorrectorEngine.")
+    parser.add_argument("--real-wav", type=Path, help="Replay 16kHz PCM16 WAV through Paraformer and the configured correction backend.")
+    parser.add_argument("--config", type=Path, metavar="PATH", help="Use a separate server JSON configuration for --real-wav.")
     parser.add_argument("--start-sec", type=float, default=0.0, help="Start offset in seconds for --real-wav.")
     parser.add_argument("--duration-sec", type=float, default=None, help="Duration in seconds for --real-wav.")
     parser.add_argument("--wav", type=Path, help="Local 16kHz mono PCM16 WAV file.")
@@ -846,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Output metrics as JSON.")
     args = parser.parse_args(argv)
 
+    if args.config and not args.real_wav:
+        parser.error("--config requires --real-wav.")
     if args.real_wav and (args.hyp or args.wav or args.synthetic):
         parser.error("--real-wav can be paired with --ref, not --hyp, --wav or --synthetic.")
     if args.real_wav:
@@ -856,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.real_wav,
                 start_sec=args.start_sec,
                 duration_sec=args.duration_sec,
+                config_path=args.config,
             )
         if args.ref:
             reference = args.ref.read_text(encoding="utf-8")

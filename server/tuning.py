@@ -137,12 +137,13 @@ def benchmark(path, report=event):
         raise ValueError("未找到本地 Paraformer 模型，请先按 README 准备模型或启动一次服务。")
     report(progress=8, status="正在加载本机校正模型")
     import torch
-    if asr.select_qwen_backend(cfg) == "mlx":
+    selected = asr.select_qwen_backend(cfg)
+    if selected == "mlx":
         from huggingface_hub import snapshot_download
         repo = cfg.get("mlx_model", asr.MLX_MODEL)
         if not Path(repo).exists():
             cfg["mlx_model"] = snapshot_download(repo, local_files_only=True)
-    elif cfg.get("qwen_device", "cuda:0").startswith("cuda") and torch.cuda.is_available():
+    elif selected == "pytorch" and cfg.get("qwen_device", "cuda:0").startswith("cuda") and torch.cuda.is_available():
         device = cfg.get("qwen_device", "cuda:0")
         if torch.cuda.mem_get_info(device)[0] < 4 * 1024**3:
             raise ValueError("空闲显存不足 4 GB，请在录音结束后关闭服务再测。")
@@ -150,7 +151,7 @@ def benchmark(path, report=event):
     corrector = asr.create_corrector(cfg)
     try:
         backend = corrector.device
-        if backend.startswith("cuda"):
+        if selected == "pytorch" and backend.startswith("cuda"):
             backend += " · " + torch.cuda.get_device_name(corrector.device)
         report(progress=16, status="测量 7.2 秒语音的校正时间", backend=backend)
         corrector.correct(asr.Session(), pcm[:32000])

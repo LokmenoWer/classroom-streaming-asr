@@ -13,6 +13,58 @@ import eval_harness
 
 
 class EvalHarnessTests(unittest.TestCase):
+    def test_real_wav_cli_uses_separate_config_for_both_models(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        import asr_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cpu.json"
+            config = {"model": "draft", "draft_threads": 2, "qwen_backend": "test", "context": "课堂"}
+            path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+            out = StringIO()
+            with (
+                patch.object(eval_harness, "_read_wav_pcm16_slice", return_value=(b"\x10\x27" * 16000, 1)),
+                patch.object(asr_server, "load_config") as default,
+                patch.object(asr_server, "StreamingRecognizer") as draft,
+                patch.object(asr_server, "create_corrector") as create,
+                redirect_stdout(out),
+            ):
+                draft.return_value.recognize.return_value = ""
+                create.return_value = Mock(spec=["correct", "close"])
+                create.return_value.correct.return_value = "测试"
+                result = eval_harness.main(["--real-wav", "demo.wav", "--config", str(path), "--json"])
+            self.assertEqual(result, 0)
+            self.assertGreater(json.loads(out.getvalue())["qwen_calls"], 0)
+            default.assert_not_called()
+            draft.assert_called_once_with("draft", "cpu", 2)
+            create.assert_called_once_with(config)
+            create.return_value.close.assert_called_once_with(wait=False)
+
+    def test_real_wav_closes_corrector_if_recognizer_fails_to_load(self):
+        import asr_server
+
+        with (
+            patch.object(eval_harness, "_read_wav_pcm16_slice", return_value=(bytes(32000), 1)),
+            patch.object(asr_server, "load_config", return_value={"model": "fake"}),
+            patch.object(asr_server, "create_corrector") as create,
+            patch.object(asr_server, "StreamingRecognizer", side_effect=RuntimeError("draft failed")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "draft failed"):
+                eval_harness.run_real_wav_benchmark(Path("demo.wav"))
+        create.return_value.close.assert_called_once_with(wait=False)
+
+    def test_config_requires_real_wav(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        err = StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+            eval_harness.main(["--synthetic", "--config", "test.json"])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--config requires --real-wav", err.getvalue())
+
     def test_replay_fingerprint_covers_only_the_selected_mono_samples(self):
         import asr_server
 

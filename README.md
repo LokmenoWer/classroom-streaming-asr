@@ -3,7 +3,7 @@
 中文课堂实时语音转录系统。Android 或 iOS App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
 - **Paraformer Streaming**：默认每 300ms 音频更新一次草稿，出字时间还取决于语音和推理耗时。
-- **Qwen3-ASR-1.7B**：在电脑上自动识别语种，校正草稿并补充标点。服务端只在日期、页码、编号等明确场景转换口述数字。例如“第四十二页讲一元二次方程”会写成“第42页讲一元二次方程”。
+- **Qwen3-ASR** 默认使用 1.7B，支持[无 GPU 服务器部署](#无-gpu-的-windows-和-linux-服务器)。在电脑上自动识别语种，校正草稿并补充标点。服务端只在日期、页码、编号等明确场景转换口述数字。例如“第四十二页讲一元二次方程”会写成“第42页讲一元二次方程”。
 - Apple Silicon 可选用 [SenseVoiceSmall](#sensevoicesmall) 核对漏字。它独立读取同一段原声，定位可能被跳过的字词。
 - **边转录边编辑**：可以修改草稿和已校正的文字。服务端按版本、音频范围和上下文合并修改，遇到无法定位的冲突时会提示核对。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
@@ -60,7 +60,7 @@
     ▼
 电脑 WebSocket 服务
     ├─ Paraformer Streaming → 实时草稿
-    ├─ Qwen3-ASR-1.7B      → 分段校正与切点复听
+    ├─ Qwen3-ASR           → 分段校正与切点复听
     ├─ SenseVoiceSmall     → 逐帧核对（可选）
     └─ recordings/         → 原声、文稿、恢复状态与历史会话
 ```
@@ -71,7 +71,7 @@
 
 ## 环境要求
 
-### Windows 电脑
+### Windows 电脑（默认 CUDA 方案）
 
 - Windows 10 / 11（已在 Windows 11 验证）
 - Python 3.11
@@ -100,6 +100,65 @@ cd classroom-streaming-asr
 ```
 
 ## 2. 创建 Python 环境并安装依赖
+
+### 无 GPU 的 Windows 和 Linux 服务器
+
+**首次部署建议用 speech.cpp 0.6B Q8**。只需约 0.84 GB 的校正模型，Windows 和 Linux 都有预编译程序。Linux 也可选 antirez，复用官方 BF16 权重。见[纯 CPU 速度与字错率实测](BENCHMARKS.md#纯-cpu-校正后端)。两种方案都保留 Paraformer 流式草稿、V2 复听、手改保护和保存流程，手机无需改动。
+
+| 后端 | 系统与依赖 | 模型格式 |
+| --- | --- | --- |
+| [speech.cpp 0.20.3](https://github.com/nyosegawa/speech.cpp/blob/v0.20.3/docs/install.md#requirements) | Windows x64 或 Linux x86-64。Linux 发行包需要 AVX2、FMA、F16C 和 glibc 2.34+ | 单个 Qwen3-ASR GGUF 文件，默认 Q8_0 |
+| [antirez/qwen-asr](https://github.com/antirez/qwen-asr/tree/924694251d9e0f18e5d86bbd06aa3ab5f870002d) | Linux 本机编译，需要 Git、C 编译器和 OpenBLAS。macOS 可用系统 Accelerate | 官方 0.6B 或 1.7B 原版 safetensors 目录，含 `vocab.json`、`merges.txt` |
+
+以下步骤用于新建 Python 3.11 环境，可跳过后面的 CUDA 和默认 Qwen 安装步骤。仍需 CPU 版 PyTorch 运行 FunASR 草稿。已有能运行草稿的环境可直接执行准备脚本。
+
+**Windows x64，PowerShell**
+
+```powershell
+py -3.11 -m venv .venv
+.venv/Scripts/python.exe -m pip install -r server/requirements-cpu.txt
+.venv/Scripts/python.exe scripts/prepare_cpu.py
+.venv/Scripts/python.exe -u server/asr_server.py
+```
+
+Windows 官方包名含 `vulkan`，可在没有 Vulkan 驱动的机器上使用 CPU。脚本校验发行包 SHA-256 并保留配套 DLL。迁移时请完整复制 `tools/speech/`。
+
+**Linux x86-64**
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements-cpu.txt
+.venv/bin/python scripts/prepare_cpu.py
+.venv/bin/python -u server/asr_server.py
+```
+
+要使用 **antirez**，在 Debian / Ubuntu 上先安装 `git build-essential libopenblas-dev`，将上面第三条命令换成以下命令。首次运行从固定提交构建常驻程序，再从 ModelScope 下载 0.6B。编译使用本机 CPU 指令集，在不同型号的服务器迁移时请重新运行 `bash scripts/build_qwen_worker.sh`。
+
+```bash
+.venv/bin/python scripts/prepare_cpu.py --backend antirez
+```
+
+**已有模型或离线部署**　准备脚本可追加 `--model 路径` 和 `--worker 路径` 指定本地权重与程序。speech.cpp 默认调用 `speech pull qwen3-asr-0.6b`，也可以手动下载 [GGUF 模型](https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF)。antirez 使用本项目编译的 `qwen_asr_worker`，可执行 `bash scripts/build_qwen_worker.sh /path/to/qwen-asr` 从包含指定提交的本地 Git 仓库构建。断网启动还需按第 3 节提前准备 Paraformer。
+
+**配置和验证**　脚本会试加载校正模型。新安装自动生成 `config.json` 和随机令牌，请按第 4 节设置手机地址。若配置已存在，脚本仅打印需合并的字段，保留原文件。重启后检查 `/health` 中的 `corrector_backend`、`corrector` 和 `draft`。不要向外公开令牌。下面是 Windows 上已有本地模型的配置片段，路径可相对项目根目录。
+
+```json
+{
+  "streaming_device": "cpu",
+  "draft_threads": 1,
+  "qwen_backend": "speech.cpp",
+  "qwen_device": "cpu",
+  "qwen_model": "server/models-local/Qwen3-ASR-0.6B-Q8_0.gguf",
+  "qwen_worker": "tools/speech/speech.exe",
+  "qwen_threads": 4
+}
+```
+
+- `qwen_threads` 可设为 1–16。准备脚本给草稿留一个逻辑核，校正最多先用 4 个线程。受容器配额限制时请按实际配额调低。在目标机用[原速回放](#在同一批录音上比较两版识别)观察草稿和校正等待时间。
+- 每个服务进程只加载一个校正模型。音频和提示词经本机管道传递，多会话依次推理。超时或进程异常时保留草稿，下次校正重新加载。启动握手和单次识别的 `qwen_timeout_seconds` 分别默认 60 秒，每次输入上限 120 秒。
+- speech.cpp 默认使用 CPU。V2 将草稿作为单独的 `draft` 参数交给模型验证，可设 `speech_cpp_speculative` 为 `false` 关闭。两个 CPU 后端都不使用 MLX 提前计算和 SenseVoiceSmall 逐帧核对。
+
+### 默认 MLX 或 PyTorch 方案
 
 **Intel Mac** 请先安装 Xcode 命令行工具（`xcode-select --install`）和 [Rust](https://rust-lang.org/tools/install/)。`text2num` 在这类设备上需要从源码编译。
 
@@ -197,7 +256,7 @@ Copy-Item config.example.json config.json
 | `history_enabled` | 默认 `true`。设为 `false` 并重启服务可关闭历史接口，电脑仍可在本机只读浏览 |
 | `paired_history_scope` | 自动配对默认仅显示该入口的课程。设为 `"all_saved"` 可额外只读共享其他已保存课程，详见[历史会话](#历史会话) |
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
-| `qwen_model` | Qwen 本地模型目录，支持相对项目根目录的路径 |
+| `qwen_model` | PyTorch 和 antirez 使用本地模型目录，speech.cpp 使用 GGUF 文件。均支持相对项目根目录的路径 |
 | `context` | 课堂领域和术语提示，可按课程修改 |
 | `mlx_speculative` | 在兼容的 MLX 后端启用草稿提议和复核，默认开启 |
 | `mlx_prefill` | 实时录音时提前计算已经收齐的音频，默认开启。需要默认的 MLX 模型、8 位解码器和 `mlx_speculative` |
@@ -207,11 +266,11 @@ Copy-Item config.example.json config.json
 | `silence_seconds` | 触发校正的静音时长 |
 | `silence_threshold` | 静音 RMS 阈值，教室噪声大时可适当调整 |
 
-可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx` 或 `pytorch`。使用 PyTorch 时可用 `qwen_device` 指定设备。
+可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx`、`pytorch`、`antirez` 或 `speech.cpp`。使用 PyTorch 时可用 `qwen_device` 指定设备。
 
 ### 草稿与校正的等待时间
 
-实时录音时，V2 先发草稿，再尝试使用空闲计算时间。按默认分段设置，当前段说到约 9 秒时可以先处理前 8 秒，到约 16.2 秒时可以再处理 8 秒。切段后，服务端核对音频、声学特征和提示词，只复用完全匹配的部分。提前计算只保留一份临时缓存，不提前出校正文字，也不改变切点。静音、音频积压、断线追赶或一致性检查失败时可跳过这项优化。它会增加切段前的计算量。
+实时录音时，V2 先发草稿。默认 MLX 后端还会尝试使用空闲计算时间。按默认分段设置，当前段说到约 9 秒时可以先处理前 8 秒，到约 16.2 秒时可以再处理 8 秒。切段后，服务端核对音频、声学特征和提示词，只复用完全匹配的部分。提前计算只保留一份临时缓存，不提前出校正文字，也不改变切点。静音、音频积压、断线追赶或一致性检查失败时可跳过这项优化。它会增加切段前的计算量。
 
 MLX 校正第一次解码时不惩罚已经出现过的词，以免压低老师反复提到的人名和术语的概率。检测到长串循环时，模型会加强重复惩罚再识别一次。若第二次仍循环，则交由服务端保留草稿。录音、分段时间和草稿模型输入均保持原样。
 
@@ -442,6 +501,7 @@ swift test --package-path ios
 
 - `cer` 是字符编辑距离除以参考稿字符数，越低越好。评测忽略大小写、空白和一般标点，保留小数点、正负号、百分号及常见运算符。中文口述数字和阿拉伯数字会按各自写法计分。参考稿归一化后为空时，`cer` 返回 `null`，仍报告插入错误数。
 - `false_splits` 和 `missed_splits` 分别统计误断和漏断。整句漏转也会计入漏断。句界分数与字错率分开报告。
+- `--real-wav` 和 `scripts/benchmark_live_asr.py` 都支持 `--config tools/cpu.json`，可以分别指定完整的测试配置，保留正在使用的 `config.json`。
 - `--wav` 在字符或句界有差异时返回退出码 1，适合固定用例回归。`--real-wav` 的退出码反映识别流程是否完成。未提供 `--ref` 时，只报告运行和分段情况。
 
 ### 在同一批录音上比较两版识别
@@ -580,4 +640,4 @@ swift test --package-path ios
 
 项目源码使用 [MIT License](LICENSE)。
 
-FunASR、Qwen、PyTorch、MLX、qwen3-asr-mlx、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
+FunASR、Qwen、PyTorch、MLX、qwen3-asr-mlx、antirez/qwen-asr、speech.cpp、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。

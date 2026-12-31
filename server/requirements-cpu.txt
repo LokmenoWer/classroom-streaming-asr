@@ -1,0 +1,5 @@
+# Windows/Linux x86-64. Require CPU wheels even if a CUDA build is available.
+--extra-index-url https://download.pytorch.org/whl/cpu
+-r requirements-base.txt
+torch==2.6.0+cpu
+transformers==4.57.6

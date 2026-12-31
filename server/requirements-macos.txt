@@ -1,15 +1,6 @@
-cn2an==0.5.24
+-r requirements-base.txt
 cryptography==51.0.1
-funasr==1.4.29
-kaldi-native-fbank==1.23.3
-modelscope==1.40.3
-numpy==1.26.4
-pandas==2.3.3
-rapidfuzz==4.0.0
-soundfile==0.14.0
-text2num==3.1.0
 torch==2.6.0
-websockets==13.1
 
 # Apple Silicon uses the Metal-backed MLX runtime.
 mlx==0.32.5; platform_machine == "arm64"

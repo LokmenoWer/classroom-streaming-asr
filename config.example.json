@@ -7,6 +7,7 @@
   "paired_history_scope": "paired",
   "streaming_device": "cpu",
   "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
+  "qwen_backend": "auto",
   "qwen_model": "server/models/Qwen3-ASR-1.7B",
   "mlx_speculative": true,
   "mlx_prefill": true,

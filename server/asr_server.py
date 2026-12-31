@@ -28,7 +28,9 @@ if __package__:
     from .corrector_engine import CorrectorEngine
     from .document import LectureDocument
     from .history import HistoryStore, error_json
-    from .mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
+    from .mlx_corrector import MLX_MODEL, MLXQwenCorrector
+    from .native_corrector import AntirezCorrector, NativeQwenCorrector, SpeechCppCorrector
+    from .qwen_common import select_qwen_backend
     from .storage import LectureStorage, validate_lecture_id
     from .transcript_format import format_transcript, segment_delta
 else:
@@ -36,7 +38,9 @@ else:
     from corrector_engine import CorrectorEngine
     from document import LectureDocument
     from history import HistoryStore, error_json
-    from mlx_corrector import MLX_MODEL, MLXQwenCorrector, select_qwen_backend
+    from mlx_corrector import MLX_MODEL, MLXQwenCorrector
+    from native_corrector import AntirezCorrector, NativeQwenCorrector, SpeechCppCorrector
+    from qwen_common import select_qwen_backend
     from storage import LectureStorage, validate_lecture_id
     from transcript_format import format_transcript, segment_delta
 
@@ -474,7 +478,12 @@ class QwenCorrector:
 
 def create_corrector(config):
     context = config.get("context", "中文课堂，准确记录老师原话。")
-    if select_qwen_backend(config) == "mlx":
+    backend = select_qwen_backend(config)
+    if backend == "antirez":
+        return AntirezCorrector(config, context)
+    if backend == "speech.cpp":
+        return SpeechCppCorrector(config, context)
+    if backend == "mlx":
         model = config.get("mlx_model", MLX_MODEL)
         path = ROOT.parent / model
         if model.startswith((".", "server/")) or path.exists():
@@ -627,7 +636,7 @@ class AsrServer:
                 failed = False
                 is_echo = False
                 try:
-                    if isinstance(self.corrector, MLXQwenCorrector):
+                    if isinstance(self.corrector, (MLXQwenCorrector, NativeQwenCorrector)):
                         corrected, is_echo = await self.corrector.correct_with_status_async(pcm)
                     else:
                         corrected = await asyncio.to_thread(self.corrector.correct, session, pcm)
@@ -836,7 +845,7 @@ class AsrServer:
     def _make_correct_fn(self, lecture: LectureSession):
         async def _correct_fn(pcm: bytes, context_hint: str | None = None) -> tuple[str, bool, bool]:
             try:
-                if isinstance(self.corrector, MLXQwenCorrector):
+                if isinstance(self.corrector, (MLXQwenCorrector, NativeQwenCorrector)):
                     text, is_echo = await self.corrector.correct_with_status_async(
                         pcm, context_hint=context_hint
                     )
@@ -861,23 +870,18 @@ class AsrServer:
             lecture.recompute_recognized_samples()
             await self._send_v2_patch(lecture, patch, persist=True)
 
-        acoustic = getattr(self.corrector, "acoustic", None) if isinstance(self.corrector, MLXQwenCorrector) else None
+        mlx = self.corrector if isinstance(self.corrector, MLXQwenCorrector) else None
+        verifier = self.corrector if isinstance(self.corrector, SpeechCppCorrector) else mlx
         return CorrectorEngine(
             document=lecture.doc,
             correct_fn=self._make_correct_fn(lecture),
             read_audio_fn=lecture.storage.read_pcm,
             config=self.config,
             on_patch=_on_patch,
-            review_empty_fn=getattr(acoustic, "review", None),
-            verify_draft_fn=(
-                self.corrector.verify_draft_async if isinstance(self.corrector, MLXQwenCorrector) else None
-            ),
-            read_context_fn=(
-                self.corrector.read_context_async if isinstance(self.corrector, MLXQwenCorrector) else None
-            ),
-            verify_boundary_fn=(
-                self.corrector.verify_boundary_async if isinstance(self.corrector, MLXQwenCorrector) else None
-            ),
+            review_empty_fn=mlx.acoustic.review if mlx and mlx.acoustic else None,
+            verify_draft_fn=verifier.verify_draft_async if verifier else None,
+            read_context_fn=mlx.read_context_async if mlx else None,
+            verify_boundary_fn=verifier.verify_boundary_async if verifier else None,
         )
 
     def _get_or_restore_lecture(self, lecture_id: str) -> LectureSession:
@@ -1914,6 +1918,7 @@ class AsrServer:
 
     async def health_request(self, connection, request):
         if request.path == "/health":
+            model = self.corrector.model_name if isinstance(self.corrector, NativeQwenCorrector) else "Qwen3-ASR-1.7B"
             body = json.dumps({
                 "status": "ok",
                 "draft": f"Paraformer {self.config.get('draft_ms', 300)}ms {self.recognizer.device}",
@@ -1921,7 +1926,7 @@ class AsrServer:
                 "clients": self.clients,
                 "history_clients": self.history_clients,
                 "history_version": 1 if self.config.get("history_enabled", True) else 0,
-                "corrector": "Qwen3-ASR-1.7B " + self.corrector.device,
+                "corrector": f"{model} {self.corrector.device}",
                 "corrector_backend": self.corrector.backend,
                 "acoustic_coverage": bool(getattr(self.corrector, "acoustic", None)
                                           and getattr(self.corrector, "_verify_enabled", False)),
