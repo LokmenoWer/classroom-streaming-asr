@@ -1,0 +1,8 @@
+# Common service and Paraformer dependencies.
+funasr==1.4.29
+kaldi-native-fbank==1.23.3
+modelscope==1.40.3
+numpy==1.26.4
+pandas==2.3.3
+soundfile==0.14.0
+websockets==13.1

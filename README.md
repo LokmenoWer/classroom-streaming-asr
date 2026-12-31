@@ -3,7 +3,7 @@
 中文课堂实时语音转录系统。Android App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
 - **Paraformer Streaming**：CPU 上生成约 480ms 延迟的快速草稿。
-- **Qwen3-ASR-1.7B**：使用 NVIDIA GPU 结合上下文校正短句并补充标点。
+- **Qwen3-ASR** 结合上下文校正短句并补充标点。默认用 NVIDIA GPU 运行 1.7B，也可在[无 GPU 的 Windows 和 Linux 服务器](#无-gpu-的-windows-和-linux-服务器)上运行 0.6B 或 1.7B。
 - **边转录边编辑**：已校正文字可随时修改，后续识别不会覆盖人工修改。
 - **暂停、继续、保存**：暂停后修改全文，继续时追加到同一个 WAV，保存时写回最终 TXT。
 - **阅读友好**：输入、移动光标或滚动阅读后，空闲 5 秒才自动回到最新行。
@@ -28,7 +28,7 @@ Android 麦克风
     ▼
 电脑 WebSocket 服务
     ├─ Paraformer Streaming → 快速草稿
-    ├─ Qwen3-ASR-1.7B     → 短句上下文校正
+    ├─ Qwen3-ASR          → 短句上下文校正
     └─ recordings/        → WAV + 人工修改后的 TXT
 ```
 
@@ -38,9 +38,9 @@ Qwen 的强制对齐模型不是必需的：它用于生成时间戳，不负责
 
 ### 电脑
 
-- Windows 10 / 11（已在 Windows 11 验证）
+- Windows 10 / 11 或 Linux x86-64
 - Python 3.11
-- NVIDIA 显卡，建议至少 8GB 显存（已在 RTX 4060 Laptop 8GB 验证）
+- 默认 CUDA 方案建议使用至少 8GB 显存的 NVIDIA 显卡（已在 Windows 11、RTX 4060 Laptop 8GB 验证）。纯 CPU 方案无需显卡。
 - 建议 16GB 内存，启动模型前保留约 5GB 可用内存
 - 约 10GB 可用磁盘空间，用于 Python 环境和模型
 
@@ -66,6 +66,55 @@ cd classroom-streaming-asr
 
 ## 2. 创建 Python 环境并安装依赖
 
+在项目根目录选择一套安装步骤。Windows 命令使用 CMD。
+
+### 无 GPU 的 Windows 和 Linux 服务器
+
+建议先试 **speech.cpp 0.6B Q8_0**。校正模型约 0.84 GB，Windows 和 Linux 都有预编译程序。Linux 上已有官方 BF16 权重的用户也可选 antirez。两种方案都用 CPU 版 PyTorch 运行 Paraformer 流式草稿，手机端无需改动。可参考[纯 CPU 校正耗时和内存占用](BENCHMARKS.md)。
+
+**Windows x64**
+
+```bat
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r server\requirements-cpu.txt
+.venv\Scripts\python.exe scripts\prepare_cpu.py
+```
+
+[speech.cpp 0.20.3 的 Windows 发行包](https://github.com/nyosegawa/speech.cpp/blob/v0.20.3/docs/install.md#requirements)名称含 `vulkan`，没有 Vulkan 驱动也能使用 CPU。脚本校验发行包的 SHA-256 并解压到 `tools\speech`。迁移时请连同配套的 `ggml*.dll` 复制整个目录。
+
+**Linux x86-64**
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements-cpu.txt
+.venv/bin/python scripts/prepare_cpu.py
+```
+
+speech.cpp 的 Linux CPU 发行包需要 AVX2、FMA、F16C 和 glibc 2.34 或更高版本。若选 [antirez/qwen-asr](https://github.com/antirez/qwen-asr/tree/924694251d9e0f18e5d86bbd06aa3ab5f870002d)，在 Debian / Ubuntu 上先安装 `git build-essential libopenblas-dev`，然后用以下命令替换上面的第三条命令。
+
+```bash
+.venv/bin/python scripts/prepare_cpu.py --backend antirez
+```
+
+首次准备 antirez 时，脚本从固定提交编译 `tools/qwen_asr_worker`，再从 ModelScope 下载官方 0.6B 权重到 `server/models/Qwen3-ASR-0.6B`。编译会使用本机 CPU 指令集。迁移到其他型号的服务器时，请在目标机运行 `bash scripts/build_qwen_worker.sh` 重新编译。
+
+**已有模型或离线部署**
+
+- speech.cpp 默认调用 `speech pull qwen3-asr-0.6b`，通过系统的 `curl` 下载模型并校验。也可以手动下载[适用于 speech.cpp 的 GGUF 文件](https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF)。例如在 Windows 上复用已有程序和权重，可运行以下命令。
+
+  ```bat
+  .venv\Scripts\python.exe scripts\prepare_cpu.py --worker tools\speech\speech.exe --model server\models\Qwen3-ASR-0.6B-Q8_0.gguf
+  ```
+
+- antirez 的 `--model` 指向含 `vocab.json`、`merges.txt` 和原版 BF16 safetensors 的 0.6B 或 1.7B 目录。`--worker` 指向本项目编译的 `qwen_asr_worker`。如有包含指定提交的本地仓库，可用 `bash scripts/build_qwen_worker.sh /path/to/qwen-asr` 离线编译。
+- 断网前还需按第 3 节准备 Paraformer。迁移程序或模型后，请按新位置更新配置中的路径。
+
+**配置与启动**
+
+准备脚本会试加载校正模型。首次安装会生成 `config.json` 和随机令牌。若配置已存在，脚本会保留原文件，请将它打印的字段合并到原配置。可以跳过下方 CUDA 依赖和第 3 节的 Qwen 模型下载，按第 4 节设置手机地址，再按第 5 节启动服务。
+
+### 默认方案（Windows、NVIDIA GPU）
+
 在项目根目录执行：
 
 ```bat
@@ -79,7 +128,7 @@ python -m venv .venv
 
 ## 3. 下载模型
 
-### Qwen3-ASR-1.7B
+### Qwen3-ASR-1.7B（默认 PyTorch 方案）
 
 ```bat
 .venv\Scripts\modelscope.exe download --model Qwen/Qwen3-ASR-1.7B --local_dir server\models\Qwen3-ASR-1.7B
@@ -93,25 +142,24 @@ python -m venv .venv
 .venv\Scripts\modelscope.exe download --model iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online --local_dir server\models\paraformer-online
 ```
 
-手动下载后，需要把 `config.json` 中的 `model` 改为对应本地路径。
+Linux 上可用 `.venv/bin/modelscope` 替换上面的 `.venv\Scripts\modelscope.exe`，并将下载目录改为 `server/models/paraformer-online`。手动下载后，需要把 `config.json` 中的 `model` 改为对应本地路径。
 
 ## 4. 创建全局配置
 
-复制示例配置：
+如果已经运行 `prepare_cpu.py`，请直接编辑 `config.json`，保留校正设置和随机令牌。仅当尚无配置文件时，才复制示例配置。
 
 ```bat
-copy config.example.json config.json
+if not exist config.json copy config.example.json config.json
 ```
 
-编辑根目录的 `config.json`：
+编辑根目录的 `config.json`，将 `serverUrl` 改为手机可访问的地址。以下示例只列出部分字段，保留文件中的其他设置。
 
 ```json
 {
   "host": "0.0.0.0",
   "port": 14514,
   "serverUrl": "ws://192.168.1.100:14514/ws",
-  "token": "请替换为自己的随机令牌",
-  "qwen_model": "server/models/Qwen3-ASR-1.7B"
+  "token": "请替换为自己的随机令牌"
 }
 ```
 
@@ -124,7 +172,14 @@ copy config.example.json config.json
 | `serverUrl` | **手机访问电脑**的地址，必须包含 `/ws` |
 | `token` | App 与服务端共用的访问令牌 |
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
-| `qwen_model` | Qwen 本地模型目录，支持相对项目根目录的路径 |
+| `draft_threads` | Paraformer 草稿线程数，默认 4，CPU 准备脚本设为 1 |
+| `qwen_backend` | 默认 `pytorch`，纯 CPU 部署可选 `speech.cpp` 或 `antirez` |
+| `qwen_model` | PyTorch 和 antirez 使用本地模型目录，speech.cpp 使用单个 GGUF 文件。路径可相对项目根目录 |
+| `qwen_worker` | speech.cpp 或 antirez 的本地可执行程序路径，可相对项目根目录 |
+| `qwen_device` | PyTorch 默认优先使用 CUDA，speech.cpp 默认使用 `cpu`，antirez 固定使用 CPU |
+| `qwen_threads` | speech.cpp 和 antirez 的推理线程数，整数 1–16。准备脚本最多分配 4 个线程，尽量为草稿留一个逻辑核 |
+| `qwen_timeout_seconds` | 两种原生后端的启动握手和每次校正分别限时，默认各 60 秒 |
+| `speech_cpp_speculative` | 默认 `true`。仅 speech.cpp 将草稿作为独立的 `draft` 参数交给模型核对，设为 `false` 可关闭 |
 | `context` | 课堂领域和术语提示，可按课程修改 |
 | `min_segment_seconds` | 静音触发校正的最短分段 |
 | `max_segment_seconds` | 连续讲话时的最长校正分段 |
@@ -154,18 +209,25 @@ set PYTHONUTF8=1
 .venv\Scripts\python.exe -u server\asr_server.py
 ```
 
+Linux 上从项目根目录启动。
+
+```bash
+.venv/bin/python -u server/asr_server.py
+```
+
 首次加载模型需要一些时间。看到服务监听提示后，检查：
 
 ```text
 http://127.0.0.1:14514/health
 ```
 
-正常结果示例：
+检查 `corrector_backend` 是否为所选的 `speech.cpp`、`antirez` 或 `pytorch`，并核对 `draft` 和 `corrector` 中的模型及设备。默认 CUDA 方案返回的主要字段如下。
 
 ```json
 {
   "status": "ok",
   "draft": "Paraformer 480ms CPU",
+  "corrector_backend": "pytorch",
   "corrector": "Qwen3-ASR-1.7B cuda:0"
 }
 ```
@@ -254,7 +316,9 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 
 ### CUDA 不可用
 
-确认安装的是 CUDA 版 PyTorch，并检查：
+如果准备使用原生 CPU 后端，请检查是否已将准备脚本打印的字段合并到 `config.json`。这两种后端不需要安装 CUDA。
+
+使用默认 GPU 方案时，请确认安装的是 CUDA 版 PyTorch，并运行以下检查。
 
 ```bat
 .venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
@@ -276,7 +340,9 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 
 ### 识别一直出草稿但长时间不校正
 
-连续讲话时最长约 12 秒校正一次。如果环境噪声较大，`silence_threshold` 可能把静音判断为讲话，可适当调整阈值或增大 `max_segment_seconds` 附近的参数进行测试。
+连续讲话时默认每 12 秒提交一段音频等待校正。若环境噪声较大，服务可能把静音判断为讲话，可适当调高 `silence_threshold` 后重试。
+
+使用 speech.cpp 或 antirez 时，每个服务进程常驻一个校正模型，多路会话排队推理。运行中校正超时或子进程异常时，服务保留该段草稿，下次校正重新加载。可先在目标机[测量单段推理耗时](BENCHMARKS.md#在目标服务器复测)，再按实际 CPU 配额调整 `qwen_threads`，观察草稿是否仍能及时更新。
 
 ### 修改配置后哪端需要重启
 
@@ -290,9 +356,12 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 ```text
 .
 ├── android/                 # 原生 Android App 与 Gradle Wrapper
+├── scripts/                 # 纯 CPU 后端准备、编译和测速
 ├── server/
 │   ├── asr_server.py        # WebSocket、双模型识别、暂停/继续/保存
-│   ├── requirements.txt     # Python 依赖
+│   ├── native_corrector.py  # speech.cpp 和 antirez 进程管理
+│   ├── requirements.txt     # 默认 PyTorch 校正依赖
+│   ├── requirements-cpu.txt # 纯 CPU 部署依赖
 │   ├── models/              # 本地模型，不提交
 │   └── recordings/          # WAV/TXT，不提交
 ├── config.example.json      # 公共配置模板
@@ -303,7 +372,7 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 
 ## 验证情况
 
-已在以下环境完成真实音频链路测试：
+默认 CUDA 方案已在以下环境完成真实音频链路测试：
 
 - RTX 4060 Laptop 8GB、16GB 内存、Windows 11
 - 中文课堂录音的流式草稿、Qwen 校正、暂停/继续和编辑保存
@@ -321,4 +390,4 @@ gradlew.bat assembleRelease -PASR_CONFIG_FILE=..\config.example.json
 
 项目源码使用 [MIT License](LICENSE)。
 
-FunASR、Qwen、PyTorch、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
+FunASR、Qwen、PyTorch、antirez/qwen-asr、speech.cpp、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。

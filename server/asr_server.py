@@ -16,10 +16,16 @@ import numpy as np
 import websockets
 from websockets.asyncio.server import serve
 
+if __package__:
+    from .native_corrector import AntirezCorrector, SpeechCppCorrector
+    from .qwen_common import SAMPLE_RATE, QwenPrompt, select_qwen_backend
+else:
+    from native_corrector import AntirezCorrector, SpeechCppCorrector
+    from qwen_common import SAMPLE_RATE, QwenPrompt, select_qwen_backend
+
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
 CONFIG_PATH = ROOT.parent / "config.json"
-SAMPLE_RATE = 16000
 CHUNK_SIZE = [0, 8, 4]
 os.environ.setdefault("MODELSCOPE_CACHE", str(ROOT / "models"))
 
@@ -95,7 +101,7 @@ class Session:
 
 
 class StreamingRecognizer:
-    def __init__(self, model_name: str, device: str):
+    def __init__(self, model_name: str, device: str, threads: int = 4):
         from funasr import AutoModel
 
         self.device = device
@@ -104,6 +110,7 @@ class StreamingRecognizer:
         self.model = AutoModel(
             model=model_name,
             device=device,
+            ncpu=threads,
             disable_update=True,
             disable_pbar=True,
         )
@@ -125,14 +132,18 @@ class StreamingRecognizer:
         return result[0].get("text", "").strip()
 
 
-class QwenCorrector:
-    def __init__(self, model_path: str, context: str):
+class QwenCorrector(QwenPrompt):
+    backend = "pytorch"
+    language = "Chinese"
+
+    def __init__(self, model_path: str, context: str, device=None):
         import torch
         from qwen_asr import Qwen3ASRModel
 
         self.context = context
         self.lock = threading.Lock()
-        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.model_name = Path(model_path).name
+        self.device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
         dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
         log.info("正在加载 Qwen3-ASR 高精度校正模型，device=%s", self.device)
         self.model = Qwen3ASRModel.from_pretrained(
@@ -146,34 +157,49 @@ class QwenCorrector:
         )
         log.info("Qwen3-ASR 高精度校正模型加载完成")
 
-    def correct(self, session: Session, pcm: bytes) -> str:
+    def correct(self, pcm: bytes, hint="", draft="") -> str:
         audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         if audio.size < SAMPLE_RATE // 4:
             return ""
-        context = self.context
-        if session.final_text:
-            context += "\n前一段课堂内容：" + session.final_text[-120:]
         with self.lock:
             result = self.model.transcribe(
                 audio=(audio, SAMPLE_RATE),
-                language="Chinese",
-                context=context,
+                language=self.language,
+                context=self._combine_context(hint),
             )
         return result[0].text.strip()
+
+    async def correct_async(self, pcm, hint="", draft=""):
+        return await asyncio.to_thread(self.correct, pcm, hint, draft)
+
+
+def create_corrector(config):
+    context = config.get("context", "中文课堂，准确记录老师原话。")
+    backend = select_qwen_backend(config)
+    if backend == "antirez":
+        return AntirezCorrector(config, context)
+    if backend == "speech.cpp":
+        return SpeechCppCorrector(config, context)
+    path = ROOT.parent / config.get("qwen_model", "server/models/Qwen3-ASR-1.7B")
+    return QwenCorrector(str(path.resolve()), context, config.get("qwen_device"))
+
+
+def close_corrector(corrector, *, wait=True):
+    close = getattr(corrector, "close", None)
+    if close is not None:
+        close(wait=wait)
 
 
 class AsrServer:
     def __init__(self, config):
         self.config = config
-        qwen_model = Path(config.get("qwen_model", "server/models/Qwen3-ASR-1.7B"))
-        if not qwen_model.is_absolute():
-            qwen_model = (ROOT.parent / qwen_model).resolve()
-        self.corrector = QwenCorrector(
-            str(qwen_model),
-            config.get("context", "中文课堂，准确记录老师原话。"),
-        )
-        self.recognizer = StreamingRecognizer(
-            config["model"], config.get("streaming_device", "cpu"))
+        self.corrector = create_corrector(config)
+        try:
+            self.recognizer = StreamingRecognizer(
+                config["model"], config.get("streaming_device", "cpu"), config.get("draft_threads", 4))
+        except BaseException:
+            close_corrector(self.corrector, wait=False)
+            raise
 
     async def send_snapshot(self, websocket, session: Session, text: str = "",
                             final: bool = False, stage: str = "draft", send: bool = True):
@@ -225,7 +251,8 @@ class AsrServer:
             try:
                 send = session.send_messages
                 try:
-                    corrected = await asyncio.to_thread(self.corrector.correct, session, pcm)
+                    hint = "前一段课堂内容：" + session.final_text[-120:] if session.final_text else ""
+                    corrected = await self.corrector.correct_async(pcm, hint, draft)
                 except Exception:
                     log.exception("Qwen 校正失败，本段保留快速草稿")
                     corrected = ""
@@ -396,24 +423,30 @@ class AsrServer:
             await self.finish(websocket, session, send_done=False)
             log.info("客户端已断开：%s", remote)
 
-    async def run(self):
-        RECORDINGS.mkdir(exist_ok=True)
-
-        async def health(connection, request):
-            if request.path == "/health":
-                body = json.dumps({
-                    "status": "ok",
-                    "draft": "Paraformer 480ms CPU",
-                    "corrector": "Qwen3-ASR-1.7B " + self.corrector.device,
-                }, ensure_ascii=False)
-                return connection.respond(HTTPStatus.OK, body + "\n")
+    async def health_request(self, connection, request):
+        if request.path != "/health":
             return None
+        body = json.dumps({
+            "status": "ok",
+            "draft": "Paraformer 480ms " + self.recognizer.device.upper(),
+            "corrector_backend": self.corrector.backend,
+            "corrector": f"{self.corrector.model_name} {self.corrector.device}",
+        }, ensure_ascii=False)
+        return connection.respond(HTTPStatus.OK, body + "\n")
 
+    async def run(self):
+        try:
+            await self._serve()
+        finally:
+            close_corrector(self.corrector, wait=False)
+
+    async def _serve(self):
+        RECORDINGS.mkdir(exist_ok=True)
         async with serve(
             self.handle,
             self.config["host"],
             self.config["port"],
-            process_request=health,
+            process_request=self.health_request,
             max_size=1024 * 1024,
             ping_interval=20,
             ping_timeout=30,
