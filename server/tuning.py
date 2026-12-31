@@ -131,6 +131,8 @@ def benchmark(path, report=event):
     os.environ.update(HF_HUB_OFFLINE="1", MODELSCOPE_OFFLINE="1")
     cfg = asr.load_config()
     check_idle(cfg)
+    if cfg.get("streaming_backend", "funasr").lower() != "funasr" or cfg.get("qwen_backend") == "none":
+        raise ValueError("自动调优需要 Paraformer 和校正模型。轻量模式请使用 scripts/benchmark_live_asr.py 测速。")
     pcm, rms = sample(path)
     model = asr.local_draft_model(cfg["model"])
     if not model:

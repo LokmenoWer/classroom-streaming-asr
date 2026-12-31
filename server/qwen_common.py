@@ -13,8 +13,8 @@ def select_qwen_backend(config, system=None, machine=None):
     if backend == "auto":
         apple = (system or sys.platform) == "darwin" and (machine or platform.machine()) == "arm64"
         return "mlx" if apple else "pytorch"
-    if backend not in {"pytorch", "mlx", "antirez", "speech.cpp"}:
-        raise ValueError(f"未知 qwen_backend：{backend}，可选 auto、pytorch、mlx、antirez、speech.cpp")
+    if backend not in {"pytorch", "mlx", "antirez", "speech.cpp", "none"}:
+        raise ValueError(f"未知 qwen_backend：{backend}，可选 auto、pytorch、mlx、antirez、speech.cpp、none")
     return backend
 
 

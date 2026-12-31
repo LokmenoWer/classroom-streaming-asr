@@ -1,0 +1,7 @@
+# Streaming recognizer with local ONNX Runtime. No PyTorch or FunASR needed.
+sherpa-onnx==2.0.4
+numpy==1.26.4
+websockets==13.1
+cn2an==0.5.24
+rapidfuzz==4.0.0
+text2num==3.1.0

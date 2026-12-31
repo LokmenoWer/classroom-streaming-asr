@@ -5,6 +5,7 @@
   "token": "replace-with-a-long-random-token",
   "history_enabled": true,
   "paired_history_scope": "paired",
+  "streaming_backend": "funasr",
   "streaming_device": "cpu",
   "model": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
   "qwen_backend": "auto",

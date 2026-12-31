@@ -139,6 +139,21 @@ class TimelineTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unpaced_draft_only_replay_measures_throughput(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wav = directory / "demo.wav"
+        with wave.open(str(wav), "wb") as out:
+            out.setparams((1, 2, live.RATE, 0, "NONE", ""))
+            out.writeframes(struct.pack("<h", 7000) * 16000)
+        recog = self.enterContext(patch.object(asr_server, "create_recognizer")).return_value
+        recog.returns_full_text = True
+        recog.recognize.side_effect = ["先", "先声", "先生", "先生好"]
+        result = await live.run(asr_server, {"qwen_backend": "none"}, wav, unpaced=True, include_text=True)
+        self.assertTrue(result["unpaced"])
+        self.assertNotIn("first_draft_ms", result)
+        self.assertAlmostEqual(result["rtf"], result["wall_sec"], delta=0.0001)
+        self.assertEqual(result["rendered_text"], "先生好")
+
     async def test_partial_last_packet_real_socket_and_no_private_text_by_default(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         wav = directory / "class.wav"

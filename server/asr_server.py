@@ -164,6 +164,7 @@ class Session:
     final_text: str = ""
     pending_text: str = ""
     draft_text: str = ""
+    draft_failed: bool = False
     audio: AudioBuffer = field(default_factory=AudioBuffer)
     audio_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     audio_queued_bytes: int = 0
@@ -253,6 +254,7 @@ class LectureSession:
     current_draft_seg_id: str | None = None
     current_draft_text: str = ""
     current_draft_start_sample: int = 0
+    draft_failed: bool = False
     after_pause_marker: bool = False
     after_audio_gap: bool = False
     long_silence_fired: bool = False
@@ -378,6 +380,8 @@ def local_draft_model(name):
 
 
 class StreamingRecognizer:
+    backend = "funasr"
+
     def __init__(self, model_name: str, device: str, threads: int = DEFAULT_THREADS):
         from funasr import AutoModel
 
@@ -427,6 +431,43 @@ class StreamingRecognizer:
         if not result:
             return ""
         return result[0].get("text", "").strip()
+
+
+def _draft_threads(config):
+    default = 1 if config.get("streaming_backend", "funasr").lower() == "sherpa-onnx" else DEFAULT_THREADS
+    return config.get("draft_threads", default)
+
+
+def create_recognizer(config):
+    backend = config.get("streaming_backend", "funasr").lower()
+    if backend == "sherpa-onnx":
+        if __package__:
+            from .sherpa_recognizer import SherpaRecognizer
+        else:
+            from sherpa_recognizer import SherpaRecognizer
+        return SherpaRecognizer(config)
+    if backend != "funasr":
+        raise ValueError(f"未知 streaming_backend：{backend}，可选 funasr、sherpa-onnx")
+    return StreamingRecognizer(config["model"], config.get("streaming_device", "cpu"), _draft_threads(config))
+
+
+def _next_draft(recognizer, previous, text):
+    # Sherpa revises the whole current segment, including retractions to empty.
+    if getattr(recognizer, "returns_full_text", False) is True:
+        return text
+    return previous + segment_delta(previous, text)
+
+
+def finalize_draft(doc, seg_id, draft_text, sample_end, *, failed=False):
+    """Commit the recognizer's own text through the normal edit/conflict merge."""
+    return doc.apply_asr_update([seg_id], [{
+        "text": format_transcript(draft_text),
+        "sample_end": sample_end,
+        "state": "finalized",
+        "failed": failed,
+        "uncertain": failed,
+        "valid_passes": int(not failed),
+    }])
 
 
 class QwenCorrector:
@@ -479,6 +520,8 @@ class QwenCorrector:
 def create_corrector(config):
     context = config.get("context", "中文课堂，准确记录老师原话。")
     backend = select_qwen_backend(config)
+    if backend == "none":
+        return None
     if backend == "antirez":
         return AntirezCorrector(config, context)
     if backend == "speech.cpp":
@@ -513,9 +556,7 @@ class AsrServer:
         self.config = config
         self.corrector = create_corrector(config)
         try:
-            self.recognizer = StreamingRecognizer(
-                config["model"], config.get("streaming_device", "cpu"),
-                config.get("draft_threads", DEFAULT_THREADS))
+            self.recognizer = create_recognizer(config)
         except BaseException:
             close_corrector(self.corrector)
             raise
@@ -533,16 +574,20 @@ class AsrServer:
         # Never change shared models or cut parameters during a capture.
         if self.clients or not CONFIG_PATH.is_file():
             return
+        # A temporarily disconnected V2 lecture can still hold a live Sherpa
+        # decoder stream. Replacing its owner would drop the current prefix.
+        if (getattr(self.recognizer, "returns_full_text", False) is True
+                and any(lecture.state == "recording" for lecture in self.lectures.values())):
+            return
         try:
             current = load_config()
             tuning = {k: current.get(k, v) for k, v in SEGMENT_DEFAULTS.items()}
             ms = current.get("draft_ms", 300)
-            threads = current.get("draft_threads", DEFAULT_THREADS)
-            if ms not in DRAFT_WINDOWS or not isinstance(threads, int) or not 1 <= threads <= 64:
+            threads = _draft_threads(current)
+            if ms not in DRAFT_WINDOWS or type(threads) is not int or not 1 <= threads <= 64:
                 raise ValueError("无效的草稿参数")
-            if threads != self.config.get("draft_threads", DEFAULT_THREADS):
-                self.recognizer = await asyncio.to_thread(
-                    StreamingRecognizer, self.config["model"], self.recognizer.device, threads)
+            if threads != _draft_threads(self.config):
+                self.recognizer = await asyncio.to_thread(create_recognizer, dict(self.config, draft_threads=threads))
             self.config.update(tuning, draft_ms=ms, draft_threads=threads)
         except Exception:
             log.exception("读取调优配置失败，保留原配置")
@@ -596,7 +641,8 @@ class AsrServer:
 
     async def process_audio(self, websocket, session, pcm, final=False, send=True):
         for block, segment in session.audio.feed(pcm, final):
-            if not final and segment is None and session.audio_queued_bytes > DRAFT_BACKLOG_BYTES:
+            if (self.corrector is not None and not final and segment is None
+                    and session.audio_queued_bytes > DRAFT_BACKLOG_BYTES):
                 # Shed stale non-final drafts when falling behind real time;
                 # keep audio.feed() and queue_correction() lossless for Qwen/WAV.
                 session.cache.clear()
@@ -604,16 +650,41 @@ class AsrServer:
                 if session.report_progress and session.processed_samples - session.reported_samples >= SAMPLE_RATE:
                     await self.send_snapshot(websocket, session, stage="progress", send=send)
                 continue
-            text = await asyncio.to_thread(
-                self.recognizer.recognize, session, block, segment is not None)
+            try:
+                text = await asyncio.to_thread(
+                    self.recognizer.recognize, session, block, segment is not None)
+                draft = _next_draft(self.recognizer, session.draft_text, text)
+            except Exception:
+                if self.corrector is not None:
+                    raise
+                log.exception("流式识别失败，保留已识别文字")
+                draft = session.draft_text
+                first_failure = not session.draft_failed
+                session.draft_failed = True
+                if first_failure and send and session.send_messages:
+                    async with session.send_lock:
+                        try:
+                            await websocket.send(json.dumps({
+                                "type": "error", "code": "draft_failed", "message": "部分音频识别失败，请核对录音",
+                            }, ensure_ascii=False))
+                        except websockets.ConnectionClosed:
+                            session.send_messages = False
             # Count actual recognizer input, excluding lookahead padding and
             # audio received in the same packet but not yet processed.
             session.processed_samples = session.audio.emitted_samples
-            if text:
+            if self.corrector is None and segment is not None:
+                session.cache.clear()
                 async with session.send_lock:
-                    text = segment_delta(session.draft_text, text)
-                    session.draft_text += text
-                    await self._send_locked(websocket, session, text, send=send)
+                    delta = segment_delta(session.final_text, format_transcript(draft))
+                    session.final_text += delta
+                    session.draft_text = ""
+                    await self._send_locked(websocket, session, delta, True, "corrected", send)
+                continue
+            if draft != session.draft_text:
+                async with session.send_lock:
+                    delta = draft.removeprefix(session.draft_text)
+                    session.draft_text = draft
+                    await self._send_locked(websocket, session, delta, send=send)
             elif session.report_progress and session.processed_samples - session.reported_samples >= SAMPLE_RATE:
                 # Silence should not look like a growing queue on the phone.
                 await self.send_snapshot(websocket, session, stage="progress", send=send)
@@ -726,8 +797,9 @@ class AsrServer:
         session.wav = AppendWave(session.text_path.with_suffix(".wav"))
         session.paused = False
         session.send_messages = True
-        session.correction_task = asyncio.create_task(
-            self.correction_worker(websocket, session))
+        if self.corrector is not None:
+            session.correction_task = asyncio.create_task(
+                self.correction_worker(websocket, session))
         session.audio_task = asyncio.create_task(
             self.audio_worker(websocket, session))
         await websocket.send(json.dumps({"type": "ready"}))
@@ -768,6 +840,7 @@ class AsrServer:
                     "type": "done",
                     "transcript": session.transcript,
                     "recording": session.text_path.stem if session.text_path else "",
+                    **({"complete": False, "issues": ["draft_failed"]} if session.draft_failed else {}),
                 }, ensure_ascii=False))
             log.info("会话结束，字数=%d，录音=%s", len(session.transcript), session.text_path)
 
@@ -863,7 +936,10 @@ class AsrServer:
 
         return _correct_fn
 
-    def _build_engine(self, lecture: LectureSession) -> CorrectorEngine:
+    def _build_engine(self, lecture: LectureSession) -> CorrectorEngine | None:
+        if self.corrector is None:
+            return None
+
         async def _on_patch(patch: dict):
             # Report the result of this cut in its patch, even when no
             # subsequent audio arrives to elicit another acknowledgement.
@@ -941,7 +1017,7 @@ class AsrServer:
         return lecture
 
     def _ensure_v2_workers(self, lecture: LectureSession):
-        if lecture.correction_task is None or lecture.correction_task.done():
+        if lecture.engine is not None and (lecture.correction_task is None or lecture.correction_task.done()):
             lecture.correction_task = asyncio.create_task(self._v2_correction_worker(lecture))
         if lecture.audio_task is None or lecture.audio_task.done():
             lecture.audio_task = asyncio.create_task(self._v2_audio_worker(lecture))
@@ -965,6 +1041,14 @@ class AsrServer:
     async def _replay_pending_correction_segments(self, lecture: LectureSession) -> None:
         """Replay persisted pending cuts in sample order."""
         if lecture.engine is None:
+            # An unfinished recording may have been made with Qwen enabled.
+            # Keep its closed cuts and user edits, and replay only active drafts.
+            closed = [s.id for s in lecture.doc.segments
+                      if s.kind == "speech" and s.state in ("pending_correction", "provisional", "suspect")]
+            if closed:
+                patch = lecture.doc.finalize_segments(closed)
+                lecture.recompute_recognized_samples()
+                await self._send_v2_patch(lecture, patch)
             return
         pending = sorted(
             (s for s in lecture.doc.segments if s.kind == "speech" and s.state == "pending_correction"),
@@ -1048,6 +1132,7 @@ class AsrServer:
             lecture.cache.clear()
             lecture.current_draft_seg_id = None
             lecture.current_draft_text = ""
+            lecture.draft_failed = False
             drafts = {
                 s.sample_start: s.id for s in lecture.doc.segments
                 if s.kind == "speech" and s.state == "draft"
@@ -1212,7 +1297,8 @@ class AsrServer:
         for block, segment in lecture.audio.feed(pcm, final=final, final_reason=final_reason):
             # Capture cut_info immediately before any await so concurrent resets never clear it.
             cut_info = lecture.audio.last_cut_info if segment is not None else None
-            if not final and segment is None and lecture.audio_queued_bytes > DRAFT_BACKLOG_BYTES:
+            if (self.corrector is not None and not final and segment is None
+                    and lecture.audio_queued_bytes > DRAFT_BACKLOG_BYTES):
                 # Shed stale non-final drafts when falling behind >3s; WAV and Qwen stay lossless.
                 lecture.cache.clear()
                 lecture.processed_samples = lecture.audio.emitted_samples
@@ -1231,15 +1317,18 @@ class AsrServer:
                 text = await asyncio.to_thread(
                     self.recognizer.recognize, lecture, block, segment is not None
                 )
+                draft = _next_draft(self.recognizer, lecture.current_draft_text, text)
             except Exception as exc:
                 log.warning(
                     "Draft recognizer failed (lecture=%s, final=%s): %s",
                     lecture.lecture_id, segment is not None, exc,
                 )
-                text = ""
+                draft = lecture.current_draft_text
+                if self.corrector is None:
+                    lecture.draft_failed = True
             lecture.processed_samples = lecture.audio.emitted_samples
 
-            if text:
+            if draft != lecture.current_draft_text:
                 patch = None
                 async with lecture.doc_lock:
                     rollback = lecture.doc.snapshot_for_rollback() if lecture.doc.pending_edits else None
@@ -1250,8 +1339,7 @@ class AsrServer:
                             if cut_info is not None
                             else lecture.audio.segment_start_sample
                         )
-                    delta = segment_delta(lecture.current_draft_text, text)
-                    lecture.current_draft_text += delta
+                    lecture.current_draft_text = draft
                     seg_end = (
                         cut_info.sample_end
                         if cut_info is not None
@@ -1322,7 +1410,16 @@ class AsrServer:
                         init_patch = lecture.doc.update_draft(seg_id, seg_start, seg_end, draft_text)
                         if send and init_patch is not None:
                             self._enqueue_v2_patch(lecture, init_patch)
-                    pending_patch = lecture.doc.mark_pending_correction(seg_id, seg_end)
+                    if self.corrector is None:
+                        pending_patch = finalize_draft(
+                            lecture.doc, seg_id, draft_text, seg_end, failed=lecture.draft_failed,
+                        )
+                        if is_silent_empty_cut and not lecture.draft_failed:
+                            lecture.record_silence_range(seg_start, seg_end)
+                        lecture.draft_failed = False
+                        lecture.recompute_recognized_samples()
+                    else:
+                        pending_patch = lecture.doc.mark_pending_correction(seg_id, seg_end)
                     if send and pending_patch is not None:
                         self._enqueue_v2_patch(lecture, pending_patch)
                 if send:
@@ -1334,23 +1431,24 @@ class AsrServer:
                 if not is_silent_empty_cut:
                     lecture.after_pause_marker = False
                     lecture.after_audio_gap = False
-                lecture.correction_queue.put_nowait((
-                    "cut",
-                    seg_id,
-                    seg_start,
-                    seg_end,
-                    draft_text,
-                    cut_info,
-                    after_pause,
-                    after_gap,
-                ))
+                if self.corrector is not None:
+                    lecture.correction_queue.put_nowait((
+                        "cut",
+                        seg_id,
+                        seg_start,
+                        seg_end,
+                        draft_text,
+                        cut_info,
+                        after_pause,
+                        after_gap,
+                    ))
                 await lecture.persist_async()
 
             # Long silence detection driven ONLY by real audio frames (never wall-clock network delay).
+            if lecture.engine is None:
+                continue
             quiet_sec = lecture.audio.continuous_quiet_seconds
-            long_thresh = lecture.engine.long_silence_seconds if lecture.engine else float(
-                self.config.get("long_silence_seconds", 15.0)
-            )
+            long_thresh = lecture.engine.long_silence_seconds
             if quiet_sec >= long_thresh:
                 if not lecture.long_silence_fired:
                     lecture.long_silence_fired = True
@@ -1874,8 +1972,9 @@ class AsrServer:
                     session.compact_text = data.get("compact_text") is True
                     session.report_progress = data.get("report_progress") is True
                     session.started = True
-                    session.correction_task = asyncio.create_task(
-                        self.correction_worker(websocket, session))
+                    if self.corrector is not None:
+                        session.correction_task = asyncio.create_task(
+                            self.correction_worker(websocket, session))
                     session.audio_task = asyncio.create_task(
                         self.audio_worker(websocket, session))
                     await websocket.send(json.dumps({"type": "ready"}))
@@ -1919,15 +2018,18 @@ class AsrServer:
     async def health_request(self, connection, request):
         if request.path == "/health":
             model = self.corrector.model_name if isinstance(self.corrector, NativeQwenCorrector) else "Qwen3-ASR-1.7B"
+            backend = self.config.get("streaming_backend", "funasr").lower()
+            draft = "Sherpa-ONNX" if backend == "sherpa-onnx" else "Paraformer"
             body = json.dumps({
                 "status": "ok",
-                "draft": f"Paraformer {self.config.get('draft_ms', 300)}ms {self.recognizer.device}",
-                "draft_threads": self.config.get("draft_threads", DEFAULT_THREADS),
+                "draft": f"{draft} {self.config.get('draft_ms', 300)}ms {self.recognizer.device}",
+                "streaming_backend": backend,
+                "draft_threads": _draft_threads(self.config),
                 "clients": self.clients,
                 "history_clients": self.history_clients,
                 "history_version": 1 if self.config.get("history_enabled", True) else 0,
-                "corrector": f"{model} {self.corrector.device}",
-                "corrector_backend": self.corrector.backend,
+                "corrector": "none" if self.corrector is None else f"{model} {self.corrector.device}",
+                "corrector_backend": "none" if self.corrector is None else self.corrector.backend,
                 "acoustic_coverage": bool(getattr(self.corrector, "acoustic", None)
                                           and getattr(self.corrector, "_verify_enabled", False)),
             }, ensure_ascii=False)

@@ -1,4 +1,4 @@
-"""Replay PCM16 WAV at recording speed over a disposable local V2 connection.
+"""Replay PCM16 WAV over a disposable local V2 connection, at recording speed by default.
 
 Text is opt-in. --include-text records the saved document and
 --include-first-pass records the first visible correction of each span.
@@ -187,7 +187,8 @@ class _Timeline:
         return done["transcript"]
 
 
-async def replay(ws, wav, directory, *, include_text=False, include_events=False, include_first_pass=False, include_drafts=False):
+async def replay(ws, wav, directory, *, include_text=False, include_events=False, include_first_pass=False,
+                 include_drafts=False, unpaced=False):
     _validate(wav)
     session = "bench_" + secrets.token_hex(8)
     await ws.send(json.dumps(dict(
@@ -213,9 +214,11 @@ async def replay(ws, wav, directory, *, include_text=False, include_events=False
                 raise ValueError("Truncated WAV data")
             pcm.update(chunk)
             deadline = begin + (offset + n) / RATE
-            await asyncio.sleep(max(0, deadline - clock()))
+            if not unpaced:
+                await asyncio.sleep(max(0, deadline - clock()))
             trace.sent.append(clock())
-            lag.append(trace.sent[-1] - deadline)
+            if not unpaced:
+                lag.append(trace.sent[-1] - deadline)
             await ws.send(struct.pack("<4sQ", b"ASR2", offset) + chunk)
             if (offset + n) % (180 * RATE) == 0:
                 print(f"Sent {(offset + n) // RATE} s, {len(trace.drafts)} draft updates", file=sys.stderr)
@@ -249,6 +252,11 @@ async def replay(ws, wav, directory, *, include_text=False, include_events=False
         "refresh_ms": _distribution([delay for _, delay in trace.refreshes]),
         **{k: _distribution([v for _, v in rows]) for k, rows in trace.final_delays().items()},
     }
+    if unpaced:
+        # Backlog timings aren't live caption latencies. Keep only throughput
+        # and checks of the resulting recording and document in this mode.
+        report = {k: v for k, v in report.items() if not k.endswith("_ms")}
+        report.update(unpaced=True, rtf=round((at - begin) * RATE / samples, 5))
     if include_text:
         report["rendered_text"] = text
     if include_drafts:
@@ -256,12 +264,13 @@ async def replay(ws, wav, directory, *, include_text=False, include_events=False
         report["refresh_updates"] = trace.refresh_updates
     if include_first_pass:
         report["first_pass"] = trace.first_pass
-    if include_events:
+    if include_events and not unpaced:
         report["events"] = trace.events()
     return report
 
 
-async def run(server, config, source, *, include_text=False, include_events=False, include_first_pass=False, include_drafts=False):
+async def run(server, config, source, *, include_text=False, include_events=False, include_first_pass=False,
+              include_drafts=False, unpaced=False):
     # All writes are directed to an isolated directory. Never use a configured
     # endpoint, port or credential, including when testing an older checkout.
     config = dict(config, token=secrets.token_hex(24), host="127.0.0.1", port=0)
@@ -280,7 +289,7 @@ async def run(server, config, source, *, include_text=False, include_events=Fals
                 async with connect(uri, max_queue=512, max_size=16 << 20, ping_interval=None) as ws:
                     report = await replay(
                         ws, wav, Path(tmp), include_text=include_text, include_events=include_events,
-                        include_first_pass=include_first_pass, include_drafts=include_drafts,
+                        include_first_pass=include_first_pass, include_drafts=include_drafts, unpaced=unpaced,
                     )
                     report["startup_ms"] = startup_ms
                     return report
@@ -300,6 +309,7 @@ def main():
     parser.add_argument("--server-dir", type=Path, default=ROOT / "server")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--wav", type=Path, required=True)
+    parser.add_argument("--unpaced", action="store_true", help="Send without waiting to measure V2 throughput")
     parser.add_argument("--include-text", action="store_true", help="Include private text for compare_asr.py")
     parser.add_argument("--include-drafts", action="store_true",
                         help="Include all private draft updates for scoring, even superseded hypotheses")
@@ -308,6 +318,8 @@ def main():
     parser.add_argument("--include-events", action="store_true",
                         help="Include [sample_end, latency_ms] pairs for timing comparisons")
     args = parser.parse_args()
+    if args.unpaced and args.include_events:
+        parser.error("--include-events requires real-time playback")
     if not (args.server_dir / "asr_server.py").is_file():
         parser.error("Expected a V2 server source directory")
     config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -318,7 +330,14 @@ def main():
 
         result = asyncio.run(run(asr_server, config, args.wav, include_text=args.include_text,
                                  include_events=args.include_events, include_first_pass=args.include_first_pass,
-                                 include_drafts=args.include_drafts))
+                                 include_drafts=args.include_drafts, unpaced=args.unpaced))
+    # This CLI runs the client and the server together in a fresh process.
+    # The high-water mark covers model startup but excludes separate workers.
+    if sys.platform in ("linux", "darwin"):
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        result["process_peak_rss_mib"] = round(peak / (1024 if sys.platform == "linux" else 1024**2), 2)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

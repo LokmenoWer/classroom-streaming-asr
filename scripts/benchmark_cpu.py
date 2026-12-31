@@ -16,7 +16,7 @@ def benchmark(config, files, warmup, threads):
 
     cfg = dict(config, qwen_device="cpu", qwen_threads=threads)
     backend = asr.select_qwen_backend(cfg)
-    if backend == "mlx":
+    if backend in ("mlx", "none"):
         raise ValueError("CPU 测速请指定 antirez、speech.cpp 或 pytorch 后端")
     if backend == "pytorch":
         import torch

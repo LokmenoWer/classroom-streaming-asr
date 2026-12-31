@@ -2,7 +2,7 @@
 
 中文课堂实时语音转录系统。Android 或 iOS App 采集麦克风音频，电脑在本地完成识别，不依赖云端 ASR API。
 
-- **Paraformer Streaming**：默认每 300ms 音频更新一次草稿，出字时间还取决于语音和推理耗时。
+- **流式识别** 默认用 Paraformer 每 300 ms 处理一次音频。2 核 2 GB 服务器可用 [Sherpa-ONNX 轻量模式](#sherpa-onnx-轻量模式)，单模型实时转写。
 - **Qwen3-ASR** 默认使用 1.7B，支持[无 GPU 服务器部署](#无-gpu-的-windows-和-linux-服务器)。在电脑上自动识别语种，校正草稿并补充标点。服务端只在日期、页码、编号等明确场景转换口述数字。例如“第四十二页讲一元二次方程”会写成“第42页讲一元二次方程”。
 - Apple Silicon 可选用 [SenseVoiceSmall](#sensevoicesmall) 核对漏字。它独立读取同一段原声，定位可能被跳过的字词。
 - **边转录边编辑**：可以修改草稿和已校正的文字。服务端按版本、音频范围和上下文合并修改，遇到无法定位的冲突时会提示核对。
@@ -59,7 +59,7 @@
     │ 16kHz / 单声道 / PCM16 / WebSocket
     ▼
 电脑 WebSocket 服务
-    ├─ Paraformer Streaming → 实时草稿
+    ├─ Paraformer 或 Sherpa-ONNX → 实时草稿
     ├─ Qwen3-ASR           → 分段校正与切点复听
     ├─ SenseVoiceSmall     → 逐帧核对（可选）
     └─ recordings/         → 原声、文稿、恢复状态与历史会话
@@ -101,9 +101,39 @@ cd classroom-streaming-asr
 
 ## 2. 创建 Python 环境并安装依赖
 
+### Sherpa-ONNX 轻量模式
+
+**2 核 2 GB 服务器可以直接运行流式识别**。关闭 Qwen 后，切段时采用流式模型最后一次输出。保留录音、手动编辑、V2 断线续传和历史会话。没有二次语音校正或自动补标点，同音字和课堂术语需要核对。参见[服务器实测](BENCHMARKS.md#sherpa-onnx-单模型转写)。
+
+在项目根目录使用独立的 Python 3.11 或 3.12 环境。以下是 Linux 命令，Windows 将 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。本方案不需要 PyTorch、FunASR、CUDA 或单独安装 ONNX Runtime，可跳过下方双模型安装和下载步骤。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements-sherpa.txt
+.venv/bin/python scripts/prepare_sherpa.py --preset zh-en
+.venv/bin/python -u server/asr_server.py
+```
+
+| 预设 | 适用场景 | 模型文件合计 |
+| --- | --- | ---: |
+| [zh](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23)（默认） | 普通话，优先低内存。Zipformer 14M，三个组件均为 INT8 | 25.4 MB |
+| [zh-en](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20) | 中英双语。INT8 编码器和 Joiner，浮点解码器 | 199.1 MB |
+
+准备脚本校验固定版本的四个文件，试加载后生成 `config.json` 和随机令牌。首次仅监听 `127.0.0.1:14514`。访问 `/health` 应看到 `streaming_backend` 为 `sherpa-onnx`、`corrector_backend` 为 `none`。如已有配置，脚本保留原文件，按打印的字段合并后重启即可切换模型。手机在异地时建议用受保护的隧道或 WSS 反向代理，保留令牌校验。
+
+**离线或自定义模型**　可用 `--model /path/to/model --model-type transducer` 替代 `--preset zh-en`。目录需提供流式 ONNX 文件和 `tokens.txt`。脚本不会下载自定义模型。其他 [Sherpa-ONNX 流式模型](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/index.html)的文件要求见下表。两个预设都使用 Transducer。
+
+| `sherpa_model_type` | 自动查找 | 可手动指定的配置字段 |
+| --- | --- | --- |
+| `transducer` | `encoder*.onnx`、`decoder*.onnx`、`joiner*.onnx` | `sherpa_encoder`、`sherpa_decoder`、`sherpa_joiner` |
+| `paraformer` | `encoder*.onnx`、`decoder*.onnx` | `sherpa_encoder`、`sherpa_decoder` |
+| `zipformer2_ctc` | `model*.onnx` | `sherpa_ctc_model` |
+
+`model` 可以是项目根目录下的相对路径或绝对路径。手动指定的文件名（含 `sherpa_tokens`）相对模型目录解析。自动选择优先使用 INT8，Transducer 解码器优先使用浮点版本。发现多个同优先级文件时需明确指定。每路会话保留独立的解码状态，所有会话共享模型。默认 `draft_threads` 为 1。
+
 ### 无 GPU 的 Windows 和 Linux 服务器
 
-**首次部署建议用 speech.cpp 0.6B Q8**。只需约 0.84 GB 的校正模型，Windows 和 Linux 都有预编译程序。Linux 也可选 antirez，复用官方 BF16 权重。见[纯 CPU 速度与字错率实测](BENCHMARKS.md#纯-cpu-校正后端)。两种方案都保留 Paraformer 流式草稿、V2 复听、手改保护和保存流程，手机无需改动。
+**需要 Qwen 二次校正时建议先试 speech.cpp 0.6B Q8**。只需约 0.84 GB 的校正模型，Windows 和 Linux 都有预编译程序。Linux 也可选 antirez，复用官方 BF16 权重。见[纯 CPU 速度与字错率实测](BENCHMARKS.md#纯-cpu-校正后端)。两种方案都保留 Paraformer 流式草稿、V2 复听、手改保护和保存流程，手机无需改动。
 
 | 后端 | 系统与依赖 | 模型格式 |
 | --- | --- | --- |
@@ -255,6 +285,7 @@ Copy-Item config.example.json config.json
 | `token` | App 与服务端共用的访问令牌 |
 | `history_enabled` | 默认 `true`。设为 `false` 并重启服务可关闭历史接口，电脑仍可在本机只读浏览 |
 | `paired_history_scope` | 自动配对默认仅显示该入口的课程。设为 `"all_saved"` 可额外只读共享其他已保存课程，详见[历史会话](#历史会话) |
+| `streaming_backend` | 默认 `funasr`，也可指定 `sherpa-onnx` |
 | `streaming_device` | 快速草稿设备，默认 `cpu`，为 Qwen 保留显存 |
 | `qwen_model` | PyTorch 和 antirez 使用本地模型目录，speech.cpp 使用 GGUF 文件。均支持相对项目根目录的路径 |
 | `context` | 课堂领域和术语提示，可按课程修改 |
@@ -266,7 +297,7 @@ Copy-Item config.example.json config.json
 | `silence_seconds` | 触发校正的静音时长 |
 | `silence_threshold` | 静音 RMS 阈值，教室噪声大时可适当调整 |
 
-可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx`、`pytorch`、`antirez` 或 `speech.cpp`。使用 PyTorch 时可用 `qwen_device` 指定设备。
+可选参数 `draft_ms` 支持 300、360 或 480 毫秒，`draft_threads` 控制草稿线程数。`qwen_backend` 默认为 `auto`，也可指定 `mlx`、`pytorch`、`antirez` 或 `speech.cpp`。设为 `none` 可直接定稿，避免加载校正模型。使用 PyTorch 时可用 `qwen_device` 指定设备。
 
 ### 草稿与校正的等待时间
 
@@ -332,7 +363,7 @@ http://127.0.0.1:14514/health
 
 ### 可选的本机调优
 
-缓存好两个模型，断开手机后双击 Windows 的 `性能调优.bat` 或 Mac 的 `性能调优.command`。需安装带 Tk 的 Python，显存不足时请先退出服务。
+自动调优适用于 Paraformer 配合校正模型。缓存好两个模型，断开手机后双击 Windows 的 `性能调优.bat` 或 Mac 的 `性能调优.command`。需安装带 Tk 的 Python，显存不足时请先退出服务。
 
 选择至少 7.2 秒的中文讲话 WAV，默认使用最近的录音。可“仅检测”后查看首字估算、推理耗时和草稿与校正文字的一致度，或直接“检测并应用”。录音仅在本机处理。工具只改草稿窗口、线程数和四项断句参数，可恢复上次配置。全部客户端断开后，下次连接生效。
 
@@ -551,6 +582,7 @@ swift test --package-path ios
 
 - `draft_ms` 从发出含该段末尾采样的音频包开始，计到收到变化的非空草稿。`correction_ms` 从同一口径的发包时间计到该段首次返回校正结果。延迟分布报告次数、均值、中位数、第 95 和 99 百分位及最大值，单位为毫秒。
 - `last_revision_ms` 统计保存在文稿中的非空语音段，从末尾采样发出到该段最后一次校正文字或调整切点。若首次校正后文字和切点一直没变，就取首次校正时延。`finalized_ms` 只统计明确进入定稿状态的段。保存时仍有待确认的文字，两项的计数可能不同。两者都排除合并后消失的段。
+- `--unpaced` 取消实时等待，测从开始推流到确认保存的吞吐量。`rtf` 是用时除以音频时长，越小越快。原速回放时请省略此参数。Linux 和 macOS 下 `process_peak_rss_mib` 包含本地测试客户端和服务进程自启动以来的内存峰值，不含单独运行的校正子进程。
 - `first_draft_ms` 从开始播放计到首次非空草稿，包含开头的静音。`save_ms` 从请求保存计到收到最终回执。`send_lag_ms` 用于检查实际发包时间偏离计划的程度。这些计时排除模型加载、手机网络和界面绘制。`startup_ms` 单独记录初始化服务端和模型的时间。
 - 配对报告的 `clips[].live` 逐段列出两版的时延。多段音频各自的第 95 百分位不能直接平均成整批的第 95 百分位。
 - 可选的 `--include-events` 记录每次更新对应的音频结束采样点和时延。两版都开启且 PCM 校验值一致时，`clips[].live.paired` 只对齐结束采样点相同且唯一的更新。重复或未匹配的点单独计数。`median_delta_ms` 是每对更新的新版减旧版时延差的中位数，负值表示更快。
@@ -640,4 +672,4 @@ swift test --package-path ios
 
 项目源码使用 [MIT License](LICENSE)。
 
-FunASR、Qwen、PyTorch、MLX、qwen3-asr-mlx、antirez/qwen-asr、speech.cpp、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。
+Sherpa-ONNX、FunASR、Qwen、PyTorch、MLX、qwen3-asr-mlx、antirez/qwen-asr、speech.cpp、Android 依赖及各模型权重分别遵循其原有许可。再分发模型或用于商业场景前，请查阅对应项目与模型页面的许可条款。

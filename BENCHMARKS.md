@@ -364,3 +364,35 @@ Paraformer 一边听一边显示草稿。Qwen 校正时，服务端把字符与�
 ```
 
 版本为 PyTorch 2.6.0、qwen-asr 0.0.6、FunASR 1.4.29、[antirez 9246942](https://github.com/antirez/qwen-asr/tree/924694251d9e0f18e5d86bbd06aa3ab5f870002d) 和 [speech.cpp 0.20.3](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.3)。官方版基线需另装 Python 版 Qwen 依赖。Windows x64 和 Linux x86-64 已检查 CPU 依赖解析与发行包校验，Linux 的 C 程序还做了 OpenBLAS 交叉编译和链接检查。两平台均未实机测速。
+
+## Sherpa-ONNX 单模型转写
+
+2 vCPU、约 2 GB 内存的 Ubuntu 24.04.4 虚拟机上，两种预设均能完成单路实时转写。中文 14M 最省内存，中英双语预设在这组中文语音上更少误识别专有名词。两者均关闭 Qwen，未运行 PyTorch 或 FunASR。
+
+测试机为 AMD EPYC 7K62，系统报告物理内存 1,967 MiB。Python 3.12.3、sherpa-onnx 2.0.4、1 个推理线程，草稿输入窗口 300 ms。服务进程限制 700 MiB、1.5 个逻辑核，禁用该服务的交换空间。客户端在同机通过 V2 WebSocket 每 100 ms 发送一包 PCM16。
+
+| 指标 | 中文 14M（zh） | 中英双语（zh-en） |
+| --- | ---: | ---: |
+| 单路原速推流 63.004 秒，收到保存回执的总用时 | 63.075 s | 63.152 s |
+| 首条非空草稿 | 1.212 s | 1.233 s |
+| 非空草稿更新次数 | 117 | 126 |
+| 触发更新的音频包发出至收到草稿，P95 | 12.1 ms | 32.5 ms |
+| 停止发包至收到保存回执 | 70 ms | 148 ms |
+| 原速推流期间的服务进程 CPU 时间 | 2.60 s | 6.89 s |
+| 不限速推流，三次用时（秒） | 2.379 / 2.316 / 2.298 | 6.645 / 6.668 / 6.626 |
+| 音频时长 ÷ 不限速平均用时 | 27.0× | 9.48× |
+| 服务进程峰值 RSS | 133 MiB | 342 MiB |
+
+- 使用 [Qwen 中文样本](https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-ASR-Repo/asr_zh.wav) 和 [FunASR 中文样本](https://isv-data.oss-cn-hangzhou.aliyuncs.com/ics/MaaS/ASR/test_audio/asr_example_zh.wav)，按此顺序拼接，结尾补 0.75 秒静音，重复 6 次。先用两段原声预热，再测三次不限速和一次原速。计时包括传输、识别、保存及回执，不含模型加载。每次核对识别进度、文稿版本、保存的 WAV 和 TXT。每个预设的四次转写结果分别一致。
+- 服务与客户端分进程，峰值取 Linux 服务进程的 `VmHWM`。两次原速测试结束时 `VmSwap` 都是 0。草稿更新延迟不含等待语音上下文的时间，不能当作每个字的发音到显示时间。
+- 双语预设使用 [Sherpa-ONNX 官方示例](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html) 的 INT8 编码器及 Joiner、浮点解码器组合。全 INT8 解码在样本里出现了重复字。更换后，双语预设在 6 次“达摩院”中识别对 5 次，另一次写成“打磨院”。中文 14M 均写成“达模院”。样本很短，不能据此推断整堂课的准确率。
+- 又将同一份 63 秒音频连续拼接 10 次，用双语预设不限速回放。处理 630.04 秒音频耗时 65.86 秒，服务进程峰值 RSS 352 MiB，保存完成，未使用交换空间。尚未测真实长课、外网延迟和多用户并发。
+
+### 在目标机复测
+
+按 [Sherpa-ONNX 轻量模式](README.md#sherpa-onnx-轻量模式) 准备模型。以下命令使用单声道 16 kHz PCM16 WAV，在临时目录启动独立服务并校验存档，不会连接正在运行的课堂服务。命令行的 `process_peak_rss_mib` 同时包含测试客户端和服务端，和上表仅统计服务进程的口径略有不同。
+
+```bash
+.venv/bin/python scripts/benchmark_live_asr.py --wav sample.wav --config config.json
+.venv/bin/python scripts/benchmark_live_asr.py --wav sample.wav --config config.json --unpaced
+```

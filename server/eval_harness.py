@@ -21,7 +21,6 @@ if __package__:
     from .audio import AudioBuffer, SAMPLE_RATE, SegmentCutInfo
     from .corrector_engine import CorrectorEngine, stitch_overlap_texts
     from .document import LectureDocument
-    from .transcript_format import segment_delta
     from .semantic import (
         _ends_with_abbreviation,
         assess_completeness,
@@ -35,7 +34,6 @@ else:
     from audio import AudioBuffer, SAMPLE_RATE, SegmentCutInfo
     from corrector_engine import CorrectorEngine, stitch_overlap_texts
     from document import LectureDocument
-    from transcript_format import segment_delta
     from semantic import (
         _ends_with_abbreviation,
         assess_completeness,
@@ -535,7 +533,7 @@ async def _run_real_wav_async(
     duration_sec: float | None = None,
     config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Replay a WAV slice through Paraformer and the configured correction backend."""
+    """Replay a WAV slice through the configured streaming and correction backends."""
     import os
     from types import SimpleNamespace
 
@@ -632,12 +630,8 @@ async def _run_real_wav_async(
 
     corrector = asr_server.create_corrector(config)
     try:
-        recognizer = asr_server.StreamingRecognizer(
-            config["model"],
-            config.get("streaming_device", "cpu"),
-            config.get("draft_threads", asr_server.DEFAULT_THREADS),
-        )
-        engine = CorrectorEngine(
+        recognizer = asr_server.create_recognizer(config)
+        engine = None if corrector is None else CorrectorEngine(
             document=doc,
             correct_fn=_timed_correct_fn,
             read_audio_fn=_read_audio_fn,
@@ -672,11 +666,11 @@ async def _run_real_wav_async(
                 draft_digest.update(b"\x01" if seg_pcm is not None else b"\x00")
                 draft_digest.update(len(encoded).to_bytes(4, "little"))
                 draft_digest.update(encoded)
-                if piece or cut_info is not None:
+                updated = asr_server._next_draft(recognizer, current_draft_text, piece)
+                if updated != current_draft_text or cut_info is not None:
                     if current_seg_id is None:
                         current_seg_id = doc.next_seg_id()
-                    if piece:
-                        current_draft_text += segment_delta(current_draft_text, piece)
+                    current_draft_text = updated
                     doc.update_draft(
                         current_seg_id,
                         cut_info.sample_start if cut_info else buf.segment_start_sample,
@@ -685,11 +679,16 @@ async def _run_real_wav_async(
                     )
                 if cut_info is not None:
                     draft_session.cache.clear()
-                    doc.mark_pending_correction(current_seg_id, cut_info.sample_end)
-                    await engine.on_segment_cut(current_seg_id, seg_pcm, current_draft_text, cut_info)
-                    await engine.drain()
+                    if engine is None:
+                        asr_server.finalize_draft(doc, current_seg_id, current_draft_text, cut_info.sample_end)
+                    else:
+                        doc.mark_pending_correction(current_seg_id, cut_info.sample_end)
+                        await engine.on_segment_cut(current_seg_id, seg_pcm, current_draft_text, cut_info)
+                        await engine.drain()
                     current_seg_id = None
                     current_draft_text = ""
+                if engine is None:
+                    continue
                 quiet = buf.continuous_quiet_seconds
                 if quiet >= engine.long_silence_seconds and not long_silence_fired:
                     await engine.on_long_silence(quiet, cutoff_sample=buf.total_samples)
@@ -707,7 +706,7 @@ async def _run_real_wav_async(
         else:
             unfin_window_sec = 0.0
 
-        failed_ids = await engine.on_save_finalize()
+        failed_ids = await engine.on_save_finalize() if engine is not None else []
         replay_sec = time.perf_counter() - replay_start
     finally:
         asr_server.close_corrector(corrector, wait=False)
@@ -715,7 +714,7 @@ async def _run_real_wav_async(
     speech_segs = [s for s in doc.segments if s.kind == "speech"]
     uncertain_segs = [s for s in speech_segs if s.uncertain]
     total_qwen_ms = sum(c["elapsed_ms"] for c in qwen_calls)
-    revisions = list(engine.boundary_revisions)
+    revisions = list(engine.boundary_revisions) if engine is not None else []
     period_retractions = sum(1 for r in revisions if r.get("retracted_period"))
     rendered = doc.rendered_text()
     stuck_pending = [s.id for s in speech_segs if s.state == "pending_correction"]
@@ -843,7 +842,7 @@ def _format_report(metrics: EvalMetrics) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate classroom streaming ASR quality (punctuation-preserving).")
     parser.add_argument("--synthetic", action="store_true", help="Run built-in 5-scenario synthetic benchmark.")
-    parser.add_argument("--real-wav", type=Path, help="Replay 16kHz PCM16 WAV through Paraformer and the configured correction backend.")
+    parser.add_argument("--real-wav", type=Path, help="Replay 16kHz PCM16 WAV using the configured streaming and correction backends.")
     parser.add_argument("--config", type=Path, metavar="PATH", help="Use a separate server JSON configuration for --real-wav.")
     parser.add_argument("--start-sec", type=float, default=0.0, help="Start offset in seconds for --real-wav.")
     parser.add_argument("--duration-sec", type=float, default=None, help="Duration in seconds for --real-wav.")

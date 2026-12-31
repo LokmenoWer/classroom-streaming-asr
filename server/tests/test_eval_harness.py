@@ -13,6 +13,23 @@ import eval_harness
 
 
 class EvalHarnessTests(unittest.TestCase):
+    def test_replay_without_qwen_uses_last_revision_and_finalizes(self):
+        import asr_server
+
+        with (
+            patch.object(eval_harness, "_read_wav_pcm16_slice", return_value=(b"\x10\x27" * 16000, 1)),
+            patch.object(asr_server, "load_config", return_value={"qwen_backend": "none"}),
+            patch.object(asr_server, "create_recognizer") as factory,
+        ):
+            recognizer = factory.return_value
+            recognizer.returns_full_text = True
+            recognizer.recognize.side_effect = ["好", "好的", "", "好的同学"]
+            report = eval_harness.run_real_wav_benchmark(Path("demo.wav"))
+        self.assertEqual(report["rendered_text"], "好的同学")
+        self.assertEqual(report["qwen_calls"], 0)
+        self.assertEqual(report["segments"][0]["state"], "finalized")
+        self.assertFalse(report["stuck_pending_segments"])
+
     def test_real_wav_cli_uses_separate_config_for_both_models(self):
         from contextlib import redirect_stdout
         from io import StringIO
